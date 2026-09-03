@@ -141,6 +141,7 @@ enum Config {
     private static let recentContextKey = "recentContext"
     private static let properNounsKey = "properNouns"
     private static let correctionRemoveFillersKey = "correctionRemoveFillers"
+    private static let sensitiveAppBundleIDsKey = "sensitiveAppBundleIDs"
 
     /// Personal 版"从分发版迁移 UserDefaults"只执行一次的标记
     private static let personalMigrationKey = "personalMigratedFromDistribution_v1"
@@ -477,6 +478,42 @@ enum Config {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty && seen.insert($0).inserted }
             UserDefaults.standard.set(cleaned, forKey: properNounsKey)
+        }
+    }
+
+    /// 敏感应用黑名单默认值（产品方案 §6.4 第 3 条）：前台是这些 app 时一律不发修正请求。
+    ///
+    /// 用 bundle id 而不是 app 名判——名字可能本地化、可能重名，bundle id 是 macOS
+    /// 识别一个应用身份的权威标识（同一处代码库其他地方判断 app 身份也一律用它，见
+    /// `PasteboardPaste.swift` / `VoiceInputApp.swift` 里的 `bundleIdentifier`）。
+    ///
+    /// **默认保守**，宁可名单不全也不要漏。只覆盖能用 bundle id 精确识别的原生 app；
+    /// 浏览器里的银行/支付网页天然不在这个机制的能力范围内——bundle id 只能识别到"这是
+    /// Chrome"，看不到具体标签页 URL，这是 bundle-id 判定法本身的边界，不是遗漏。
+    static let defaultSensitiveAppBundleIDs: [String] = [
+        "com.1password.1password",          // 1Password 8（当前版本）
+        "com.agilebits.onepassword7",        // 1Password 7（旧版本仍有人在用）
+        "com.apple.keychainaccess",          // 钥匙串访问
+        "com.apple.Passwords",               // macOS 15+ 内置「密码」App
+        "com.apple.systempreferences",       // 系统设置（Ventura 改名后 bundle id 未变）
+        "com.bitwarden.desktop",             // Bitwarden
+    ]
+
+    /// 敏感应用黑名单（可配置，持久化到 UserDefaults）。
+    /// 用户从没配置过时用内置的保守默认值；一旦保存过（哪怕存的是空表），尊重用户的显式选择。
+    static var sensitiveAppBundleIDs: [String] {
+        get {
+            guard UserDefaults.standard.object(forKey: sensitiveAppBundleIDsKey) != nil else {
+                return defaultSensitiveAppBundleIDs
+            }
+            return UserDefaults.standard.stringArray(forKey: sensitiveAppBundleIDsKey) ?? []
+        }
+        set {
+            var seen = Set<String>()
+            let cleaned = newValue
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            UserDefaults.standard.set(cleaned, forKey: sensitiveAppBundleIDsKey)
         }
     }
 

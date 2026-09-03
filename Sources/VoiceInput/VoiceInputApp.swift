@@ -1365,6 +1365,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
             return
         }
 
+        // 敏感应用黑名单（产品方案 §6.4 第 3 条）：命中就完全不发请求，不只是不用结果——
+        // 文本一旦发出就已经到了第三方服务器，事后判断挽救不了。
+        // 用 lastFrontmostApp（录音开始时记的目标应用），不用当前前台应用——修正触发时
+        // 前台通常已经是本 app 自己（面板/菜单），真正的"用户在哪个 app 里说话"记在这里。
+        let targetBundleID = lastFrontmostApp?.bundleIdentifier
+        if TextCorrector.isSensitiveApp(bundleID: targetBundleID) {
+            Log.log("[Correct] 目标应用在敏感黑名单，跳过修正：\(targetBundleID ?? "?")")
+            panel.flashHint("该应用在敏感名单中，未发送修正请求")
+            return
+        }
+
         panel.enterCorrecting()
         isCorrecting = true
 

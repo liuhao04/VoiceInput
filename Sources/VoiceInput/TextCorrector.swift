@@ -94,6 +94,10 @@ enum CorrectionError: Error, Equatable {
     case empty
     /// 模型返回的内容明显不是"修正后的原文"（例如答非所问、长篇解释）
     case implausible
+    /// 长度护栏：修正结果相对原文的字数变化超过阈值（产品方案 §4.3 第 2 条）。
+    /// 与 `.implausible` 的区别：`.implausible` 拦的是"离谱"（答非所问、大段解释），
+    /// 这条拦的是"过头"（改动幅度超出正常纠错/排版范围，可能悄悄删了不该删的内容）。
+    case lengthOutOfRange
 
     var userMessage: String {
         switch self {
@@ -104,6 +108,7 @@ enum CorrectionError: Error, Equatable {
         case .insufficientBalance: return "修正服务余额不足，请到服务商控制台充值"
         case .badStatus(let code, _): return "修正服务返回错误（\(code)）"
         case .malformed, .empty, .implausible: return "修正结果异常"
+        case .lengthOutOfRange: return "修正结果长度变化过大，已用原文"
         }
     }
 }
@@ -285,10 +290,30 @@ final class TextCorrector {
 
     // MARK: - 响应解析（纯函数，可单测）
 
+    /// 长度护栏的容忍比例：修正结果字数相对原文变化超过这个比例就判定异常（产品方案 §4.3 第 2 条）。
+    static let lengthGuardRatio: Double = 0.30
+
+    /// 绝对字数下限：变化字数不超过这个值时，不管百分比多高都放行。
+    /// 短文本天然会被百分比噪声误伤——3 个字改 1 个字就是 33%，
+    /// 但这种改动本身风险很低，不该被护栏拦下来。这是确定性数值判断，
+    /// 符合"本地只做确定性处理"的通则，不涉及任何语义判断。
+    static let lengthGuardMinDelta: Int = 3
+
+    /// 纯函数：判断长度变化是否超出护栏。可单测，不依赖网络响应结构。
+    static func lengthOutOfGuard(original: Int, corrected: Int) -> Bool {
+        guard original > 0 else { return false }
+        let delta = abs(corrected - original)
+        guard delta > lengthGuardMinDelta else { return false }
+        let ratio = Double(delta) / Double(original)
+        return ratio > lengthGuardRatio
+    }
+
     /// 从 OpenAI 兼容响应里取出修正后的文本，并做基本合理性检查。
     ///
-    /// 这里只拦"模型明显没在做校对"的情况（空结果、长篇大论）。
-    /// 产品方案里 ±30% 的精细长度护栏属于第二步，此处不做。
+    /// 两层拦截，拦的是两类不同的问题：
+    /// - `.implausible`：模型明显没在做校对（答非所问、长篇解释），量级远超正常修正。
+    /// - `.lengthOutOfRange`：改动幅度超出 ±30% 护栏，可能悄悄删了不该删的内容，
+    ///   或者塞了不该塞的内容——即使没到"离谱"的程度也要拦（产品方案 §4.3 第 2 条）。
     static func parseResponse(_ data: Data, originalText: String) -> Result<String, CorrectionError> {
         guard
             let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -320,6 +345,10 @@ final class TextCorrector {
         // 模型答非所问（写了一大段解释）时长度会离谱地膨胀，直接判废用原文
         if cleaned.count > max(originalText.count * 2 + 40, 80) {
             return .failure(.implausible)
+        }
+        // ±30% 长度护栏：没到"离谱"但改动幅度仍超出正常纠错/排版范围
+        if lengthOutOfGuard(original: originalText.count, corrected: cleaned.count) {
+            return .failure(.lengthOutOfRange)
         }
         return .success(cleaned)
     }
@@ -388,6 +417,18 @@ final class TextCorrector {
     /// 是否已具备可用配置（启用 + 有 key）
     static var isReady: Bool {
         Config.correctionEnabled && !Config.correctionAPIKey.isEmpty
+    }
+
+    /// 前台应用是否命中敏感黑名单（产品方案 §6.4 第 3 条）。纯函数，可单测。
+    ///
+    /// 命中时上层必须**完全不发修正请求**（不只是不用结果——请求本身就不该发出去），
+    /// 因为一旦发出，文本已经离开本机到达第三方服务器，"事后丢弃"挽救不了。
+    /// bundleID 为 nil（取不到前台应用信息）时保守放行，不拦——拦住会让功能在正常场景
+    /// 里意外失效，而"取不到 bundle id"本身极少发生在真正敏感的场景（那些都是有明确
+    /// bundle id 的原生 app）。
+    static func isSensitiveApp(bundleID: String?, blacklist: [String] = Config.sensitiveAppBundleIDs) -> Bool {
+        guard let bundleID = bundleID, !bundleID.isEmpty else { return false }
+        return blacklist.contains(bundleID)
     }
 
     /// 修正一段文本。completion 保证在主线程被调用**恰好一次**，

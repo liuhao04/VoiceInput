@@ -469,3 +469,120 @@ extension TextCorrectorTests {
         XCTAssertTrue(verbatim.contains("\n\n【保留原话】"), "【保留原话】前应有空行")
     }
 }
+
+/// 护栏一：±30% 长度护栏（产品方案 §4.3 第 2 条）。
+/// 与 `.implausible` 分工：那条拦"离谱"（答非所问），这条拦"过头但没到离谱"的改动幅度。
+extension TextCorrectorTests {
+
+    // MARK: 纯函数边界值
+
+    func testLengthOutOfGuardAllowsExactlyThirtyPercentGrowth() {
+        // 原文 100 字，改动 30 字 = 恰好 30%，用 100 而不是小基数避免和下面的
+        // 绝对字数下限（3 字）互相干扰，单独隔离出比例边界
+        XCTAssertFalse(TextCorrector.lengthOutOfGuard(original: 100, corrected: 130))
+    }
+
+    func testLengthOutOfGuardRejectsJustOverThirtyPercentGrowth() {
+        // 原文 100 字，改动 31 字 = 31%，刚好越过阈值，应拦
+        XCTAssertTrue(TextCorrector.lengthOutOfGuard(original: 100, corrected: 131))
+    }
+
+    func testLengthOutOfGuardRejectsShrinkageBeyondThreshold() {
+        // 悄悄删掉了将近一半的内容——这正是这道护栏要防的"改过头"
+        XCTAssertTrue(TextCorrector.lengthOutOfGuard(original: 20, corrected: 11))
+    }
+
+    /// 绝对字数下限：短文本天然会被百分比噪声误伤（3 个字改 1 个字就是 33%），
+    /// 但风险很低，不该被拦。这是确定性数值判断（本地只做确定性处理的通则）。
+    func testLengthOutOfGuardIgnoresTinyAbsoluteDifferencesOnShortText() {
+        XCTAssertFalse(TextCorrector.lengthOutOfGuard(original: 3, corrected: 2))
+        XCTAssertFalse(TextCorrector.lengthOutOfGuard(original: 5, corrected: 7))
+    }
+
+    func testLengthOutOfGuardHandlesEmptyOriginalWithoutCrashing() {
+        // 原文长度 0 是不该出现的边界（TextCorrector.correct 不会用空原文调用），
+        // 但纯函数必须对任何输入都是防御性的：不能除零崩溃。
+        XCTAssertFalse(TextCorrector.lengthOutOfGuard(original: 0, corrected: 5))
+    }
+
+    // MARK: 接入 parseResponse 的故障注入
+
+    /// 故障注入：模拟模型悄悄删掉了大段内容（这正是产品方案里"改过头"最危险的形态——
+    /// 用户完全看不出少了什么）。护栏必须拒收，返回 .lengthOutOfRange 而不是把削掉的
+    /// 结果当成功返回。
+    func testParseRejectsResultThatSilentlyDropsMoreThanThirtyPercent() {
+        let original = "先帮我把专名词典的导入做完，然后再看一下上下文窗口要不要跟着调整一下"
+        let corrected = "先帮我把专名词典的导入做完"  // 后半句被整段吃掉了
+        let result = TextCorrector.parseResponse(responseData(content: corrected), originalText: original)
+        XCTAssertEqual(result.failureError, .lengthOutOfRange)
+    }
+
+    /// 故障注入：模型往结果里塞了不属于原文的内容，但篇幅还没到触发 .implausible
+    /// 的量级（那条阈值给的余量很大，见 parseResponse 注释）。这类"没离谱但过头"的膨胀
+    /// 正是新增这道护栏要单独拦下的，不能被老的 .implausible 检查漏过去。
+    func testParseRejectsModerateExpansionBelowImplausibleThreshold() {
+        let original = "帮我把这个问题记下来"  // 10 字
+        let corrected = "帮我把这个问题记下来，另外我建议你也一并检查一下相关的历史记录"  // 远超 30%，但远小于 implausible 的门槛
+        let result = TextCorrector.parseResponse(responseData(content: corrected), originalText: original)
+        XCTAssertEqual(result.failureError, .lengthOutOfRange)
+    }
+
+    /// 保证新护栏没有让老的"离谱"判定失效——量级远超两者阈值时，仍归类为更具体的 .implausible。
+    func testImplausibleOutputStillClassifiedAsImplausibleNotJustLengthOutOfRange() {
+        let original = "帮我打开 Claude"
+        let rambling = String(repeating: "这是模型在解释它做了什么修改以及为什么。", count: 20)
+        let result = TextCorrector.parseResponse(responseData(content: rambling), originalText: original)
+        XCTAssertEqual(result.failureError, .implausible)
+    }
+
+    func testLengthOutOfRangeHasActionableUserMessage() {
+        XCTAssertEqual(CorrectionError.lengthOutOfRange.userMessage, "修正结果长度变化过大，已用原文")
+    }
+}
+
+/// 护栏二：敏感应用黑名单（产品方案 §6.4 第 3 条）。
+/// 前台是这些 app 时一律不发修正请求——文本一旦发出就到了第三方服务器，
+/// 事后判断挽救不了，所以判定点必须在"发不发请求"之前，不是在"用不用结果"之前。
+extension TextCorrectorTests {
+
+    func testIsSensitiveAppMatchesBundleIDInBlacklist() {
+        let blacklist = ["com.1password.1password", "com.apple.keychainaccess"]
+        XCTAssertTrue(TextCorrector.isSensitiveApp(bundleID: "com.1password.1password", blacklist: blacklist))
+    }
+
+    func testIsSensitiveAppDoesNotMatchUnlistedBundleID() {
+        let blacklist = ["com.1password.1password"]
+        XCTAssertFalse(TextCorrector.isSensitiveApp(bundleID: "com.apple.Terminal", blacklist: blacklist))
+    }
+
+    /// 故障注入：拿不到前台应用信息（NSWorkspace 偶发返回 nil 的边界场景）。
+    /// 保守放行而不是拦：这个功能一旦对"信息缺失"这种常见噪声也拦，就会在正常场景里
+    /// 意外失效；真正敏感的原生 app 都有稳定注册的 bundle id，取不到信息本身极少发生
+    /// 在这些场景。此行为已在 TextCorrector.isSensitiveApp 的文档注释里明确写出，
+    /// 这里用测试把它钉住，防止以后有人"顺手"改成拦截。
+    func testIsSensitiveAppFailsOpenWhenBundleIDUnavailable() {
+        XCTAssertFalse(TextCorrector.isSensitiveApp(bundleID: nil, blacklist: Config.defaultSensitiveAppBundleIDs))
+        XCTAssertFalse(TextCorrector.isSensitiveApp(bundleID: "", blacklist: Config.defaultSensitiveAppBundleIDs))
+    }
+
+    func testIsSensitiveAppUsesInjectedBlacklistNotAHardcodedOne() {
+        // 同一个 bundle id，在自定义的空表里应该放行——证明判定确实读的是传入的列表，
+        // 不是内部写死的名单（"列表可配置"这条约束）。
+        XCTAssertFalse(TextCorrector.isSensitiveApp(bundleID: "com.1password.1password", blacklist: []))
+    }
+
+    /// 默认名单要覆盖产品方案 §6.4 第 3 条点名的几类：密码管理器、钥匙串、系统设置。
+    func testDefaultSensitiveBlacklistCoversNamedCategories() {
+        let defaults = Config.defaultSensitiveAppBundleIDs
+        XCTAssertTrue(defaults.contains("com.1password.1password"), "应覆盖 1Password")
+        XCTAssertTrue(defaults.contains("com.apple.keychainaccess"), "应覆盖钥匙串访问")
+        XCTAssertTrue(defaults.contains("com.apple.systempreferences"), "应覆盖系统设置")
+    }
+
+    /// 默认列表本身不该有重复或空字符串——这些是纯数据层面的确定性检查，不涉及语义判断。
+    func testDefaultSensitiveBlacklistHasNoDuplicatesOrBlankEntries() {
+        let defaults = Config.defaultSensitiveAppBundleIDs
+        XCTAssertEqual(Set(defaults).count, defaults.count, "默认名单里有重复的 bundle id")
+        XCTAssertTrue(defaults.allSatisfy { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+    }
+}
