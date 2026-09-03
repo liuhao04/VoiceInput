@@ -142,6 +142,7 @@ enum Config {
     private static let properNounsKey = "properNouns"
     private static let correctionRemoveFillersKey = "correctionRemoveFillers"
     private static let sensitiveAppBundleIDsKey = "sensitiveAppBundleIDs"
+    private static let aiCorrectionPrivacyNoticeShownKey = "aiCorrectionPrivacyNoticeShownV1"
 
     /// Personal 版"从分发版迁移 UserDefaults"只执行一次的标记
     private static let personalMigrationKey = "personalMigratedFromDistribution_v1"
@@ -396,6 +397,16 @@ enum Config {
     static var correctionEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: correctionEnabledKey) }
         set { UserDefaults.standard.set(newValue, forKey: correctionEnabledKey) }
+    }
+
+    /// 是否已经展示过并确认过"首次开启 AI 修正"的隐私强提示（产品方案 §6.4 第 1 条）。
+    /// 开启这个功能意味着识别文本、上下文、专名词典会发到第三方服务器，这是当前版本
+    /// 没有的性质变化，必须显式告知一次。命名带 `V1` 后缀：告知内容以后如果发生实质性
+    /// 变化（比如新增了会外发的字段），应该改用新 key 让用户再看一次，而不是复用旧 key
+    /// 让新变化悄悄绕过已经看过旧版提示的用户。
+    static var aiCorrectionPrivacyNoticeShown: Bool {
+        get { UserDefaults.standard.bool(forKey: aiCorrectionPrivacyNoticeShownKey) }
+        set { UserDefaults.standard.set(newValue, forKey: aiCorrectionPrivacyNoticeShownKey) }
     }
 
     static var correctionService: CorrectionService {

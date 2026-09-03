@@ -7,10 +7,14 @@ final class CorrectionFlowTests: XCTestCase {
 
     /// 每个用例跑完都把配置还原，避免污染开发机上的真实设置
     private var saved: (enabled: Bool, service: CorrectionService, quality: CorrectionQuality, timeout: Double)!
+    private var savedSensitiveApps: [String]!
+    private var savedPrivacyNoticeShown: Bool!
 
     override func setUp() {
         super.setUp()
         saved = (Config.correctionEnabled, Config.correctionService, Config.correctionQuality, Config.correctionTimeout)
+        savedSensitiveApps = Config.sensitiveAppBundleIDs
+        savedPrivacyNoticeShown = Config.aiCorrectionPrivacyNoticeShown
     }
 
     override func tearDown() {
@@ -18,6 +22,8 @@ final class CorrectionFlowTests: XCTestCase {
         Config.correctionService = saved.service
         Config.correctionQuality = saved.quality
         Config.correctionTimeout = saved.timeout
+        Config.sensitiveAppBundleIDs = savedSensitiveApps
+        Config.aiCorrectionPrivacyNoticeShown = savedPrivacyNoticeShown
         super.tearDown()
     }
 
@@ -224,5 +230,48 @@ final class CorrectionFlowTests: XCTestCase {
         XCTAssertEqual(back.text, "旧记录")
         XCTAssertNil(back.corrected)
         XCTAssertEqual(back.edited, "改过")
+    }
+
+    // MARK: - 敏感应用黑名单（产品方案 §6.4 第 3 条）
+
+    /// 用户从没配置过时要用内置的保守默认值，不能是空表——空表等于这道护栏形同虚设。
+    func testSensitiveAppBundleIDsFallsBackToConservativeDefaultsWhenNeverConfigured() {
+        UserDefaults.standard.removeObject(forKey: "sensitiveAppBundleIDs")
+        XCTAssertEqual(Config.sensitiveAppBundleIDs, Config.defaultSensitiveAppBundleIDs)
+        XCTAssertFalse(Config.sensitiveAppBundleIDs.isEmpty)
+    }
+
+    /// "列表可配置"：用户显式存过（哪怕存的是空表）要尊重这个选择，不能被默认值覆盖回去。
+    func testSensitiveAppBundleIDsRespectsExplicitEmptyList() {
+        Config.sensitiveAppBundleIDs = []
+        XCTAssertEqual(Config.sensitiveAppBundleIDs, [])
+    }
+
+    /// 存取要去重、去空白，和专名词典的清洗规则一致
+    func testSensitiveAppBundleIDsDeduplicatesAndTrims() {
+        Config.sensitiveAppBundleIDs = ["  com.apple.keychainaccess  ", "com.apple.keychainaccess", "", "  "]
+        XCTAssertEqual(Config.sensitiveAppBundleIDs, ["com.apple.keychainaccess"])
+    }
+
+    /// 端到端串联：Config 存的黑名单要真的能喂给 TextCorrector.isSensitiveApp 判定命中
+    func testConfiguredSensitiveAppBundleIDsAreHonoredByIsSensitiveApp() {
+        Config.sensitiveAppBundleIDs = ["com.example.mybank"]
+        XCTAssertTrue(TextCorrector.isSensitiveApp(bundleID: "com.example.mybank", blacklist: Config.sensitiveAppBundleIDs))
+        XCTAssertFalse(TextCorrector.isSensitiveApp(bundleID: "com.apple.Terminal", blacklist: Config.sensitiveAppBundleIDs))
+    }
+
+    // MARK: - 首次开启隐私提示（产品方案 §6.4 第 1 条）
+
+    /// 一次性标记默认必须是"没看过"，否则老用户静默跳过这个必须显式告知的环节
+    func testPrivacyNoticeShownDefaultsToFalse() {
+        UserDefaults.standard.removeObject(forKey: "aiCorrectionPrivacyNoticeShownV1")
+        XCTAssertFalse(Config.aiCorrectionPrivacyNoticeShown)
+    }
+
+    func testPrivacyNoticeShownRoundTripsThroughUserDefaults() {
+        Config.aiCorrectionPrivacyNoticeShown = true
+        XCTAssertTrue(Config.aiCorrectionPrivacyNoticeShown)
+        Config.aiCorrectionPrivacyNoticeShown = false
+        XCTAssertFalse(Config.aiCorrectionPrivacyNoticeShown)
     }
 }

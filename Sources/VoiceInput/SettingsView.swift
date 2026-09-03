@@ -123,6 +123,10 @@ struct SettingsView: View {
     @State private var correctionStatusIsError: Bool = false
     @State private var correctionTesting: Bool = false
 
+    @State private var sensitiveApps: [String] = Config.sensitiveAppBundleIDs
+    @State private var newSensitiveApp: String = ""
+    @State private var selectedSensitiveApp: String? = nil
+
     @State private var properNouns: [String] = Config.properNouns
     @State private var newProperNoun: String = ""
     @State private var selectedProperNoun: String? = nil
@@ -548,6 +552,80 @@ struct SettingsView: View {
         Log.log("[Settings] 专名词典删除「\(word)」，现有 \(properNouns.count) 个")
     }
 
+    /// 敏感应用黑名单（产品方案 §6.4 第 3 条）：前台是列表里的 app 时，AI 修正一律不发请求。
+    /// 用 bundle id 而不是 app 名——名字可能重名或本地化，bundle id 是 macOS 权威标识。
+    private var sensitiveAppSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("敏感应用（不发送修正请求）")
+
+            Text("前台是这些应用时，点「修正」不会发出任何请求——不是发了再丢弃结果，是根本不发。用 Bundle ID 而不是应用名字判断，例如 1Password 是 com.1password.1password（可在「关于本机」或 Finder 里应用的「显示简介」中查看）。")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                TextField("输入 Bundle ID 后回车添加，例如 com.1password.1password", text: $newSensitiveApp)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { addSensitiveApp() }
+                Button("添加") { addSensitiveApp() }
+                    .controlSize(.small)
+                    .disabled(newSensitiveApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            List(selection: $selectedSensitiveApp) {
+                ForEach(sensitiveApps, id: \.self) { bundleID in
+                    Text(bundleID)
+                        .font(.system(size: 12, design: .monospaced))
+                        .tag(bundleID)
+                }
+            }
+            .listStyle(.plain)
+            .frame(minHeight: 100)
+            .border(Color(nsColor: .separatorColor), width: 0.5)
+
+            HStack(spacing: 8) {
+                Button("删除") { deleteSelectedSensitiveApp() }
+                    .controlSize(.small)
+                    .disabled(selectedSensitiveApp == nil)
+                Button("恢复默认名单") { restoreDefaultSensitiveApps() }
+                    .controlSize(.small)
+                Spacer()
+                Text("\(sensitiveApps.count) 个")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private func addSensitiveApp() {
+        let bundleID = newSensitiveApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bundleID.isEmpty, !sensitiveApps.contains(bundleID) else {
+            newSensitiveApp = ""
+            return
+        }
+        var updated = sensitiveApps
+        updated.append(bundleID)
+        Config.sensitiveAppBundleIDs = updated
+        sensitiveApps = Config.sensitiveAppBundleIDs
+        newSensitiveApp = ""
+        Log.log("[Settings] 敏感应用名单添加「\(bundleID)」，现有 \(sensitiveApps.count) 个")
+    }
+
+    private func deleteSelectedSensitiveApp() {
+        guard let bundleID = selectedSensitiveApp else { return }
+        Config.sensitiveAppBundleIDs = sensitiveApps.filter { $0 != bundleID }
+        sensitiveApps = Config.sensitiveAppBundleIDs
+        selectedSensitiveApp = nil
+        Log.log("[Settings] 敏感应用名单删除「\(bundleID)」，现有 \(sensitiveApps.count) 个")
+    }
+
+    private func restoreDefaultSensitiveApps() {
+        Config.sensitiveAppBundleIDs = Config.defaultSensitiveAppBundleIDs
+        sensitiveApps = Config.sensitiveAppBundleIDs
+        selectedSensitiveApp = nil
+        Log.log("[Settings] 敏感应用名单已恢复默认（\(sensitiveApps.count) 个）")
+    }
+
     private var forcedReplaceSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("对识别结果做无条件的字符串替换，在 AI 修正之前执行。\n⚠️ 源词在别的语境里也合法时会误伤（比如 cloud→claude 会把你真想说的 cloud 也改掉）。\n能交给专名词典的就别写在这里。")
@@ -790,6 +868,10 @@ struct SettingsView: View {
                     }
                 }
 
+                Divider()
+
+                sensitiveAppSection
+
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 4) {
                         Text("API Key 从")
@@ -865,6 +947,23 @@ struct SettingsView: View {
             return
         }
 
+        // 首次开启 AI 修正的隐私强提示（产品方案 §6.4 第 1 条）：开启意味着识别文本、
+        // 上下文、专名词典会发到第三方服务器，这是当前版本没有的性质变化，必须显式告知。
+        // 判据只看"有没有看过"，不看"这次是不是从关到开"——用户关了又开不该再看一遍，
+        // 但只要一次没看过（包括从没打开过设置就直接改了别的字段又保存），
+        // 只要这次保存的目标状态是"开"，就必须先过这一关。
+        if correctionEnabled && !Config.aiCorrectionPrivacyNoticeShown {
+            guard confirmAICorrectionPrivacyNotice() else {
+                correctionEnabled = false
+                correctionStatusIsError = true
+                correctionSaveStatus = "已取消启用"
+                Log.log("[Settings] 用户在隐私提示处取消启用 AI 修正")
+                return
+            }
+            Config.aiCorrectionPrivacyNoticeShown = true
+            Log.log("[Settings] 用户已确认 AI 修正隐私提示")
+        }
+
         Config.correctionService = correctionService
         Config.correctionAPIKey = key
         Config.correctionQuality = correctionQuality
@@ -877,6 +976,26 @@ struct SettingsView: View {
             correctionSaveStatus = "已保存"
         }
         Log.log("[Settings] AI 修正配置已保存 enabled=\(correctionEnabled) service=\(correctionService.rawValue) quality=\(correctionQuality.rawValue) timeout=\(Int(correctionTimeout))s")
+    }
+
+    /// 首次开启 AI 修正时的一次性隐私告知。原生 NSAlert，不做自定义样式。
+    /// 内容对齐产品方案 §6.4 第 1 条："明确告知文本将发送到所选服务商，并说明上下文机制"。
+    private func confirmAICorrectionPrivacyNotice() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "开启 AI 修正前请确认"
+        alert.informativeText = """
+        开启后，每次点「修正」都会把这些内容发送到你选择的修正服务商（当前是\(correctionService.displayName)）：
+
+        • 这一次的识别文本（也就是你刚说的这句话）
+        • 最近最多 \(TextCorrector.contextLimit) 条你已采纳的历史输入，用于判断话题和用词习惯
+        • 你在「专名词典」里声明的专有名词
+
+        这些内容会离开本机，发送到第三方服务器。已有的保护措施：前台是 1Password、钥匙串访问、系统设置等敏感应用时不会发送；修正结果与原文长度差异过大会被自动丢弃改用原文。你可以随时在这个页面关闭 AI 修正，或在下方的「敏感应用」列表里增删。
+        """
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "我知道了，继续启用")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func sectionHeader(_ title: String) -> some View {
