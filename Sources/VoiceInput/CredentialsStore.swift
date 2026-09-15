@@ -2,7 +2,7 @@ import Foundation
 
 /// 凭证存储：`~/Library/Application Support/<CFBundleName>/credentials.json`
 ///
-/// 替代 Keychain。原因见 CLAUDE.md "Keychain: Don't Use It" —— macOS Developer ID
+/// 替代 Keychain。原因见下方注释 —— macOS Developer ID
 /// 签名 + 非沙盒 + 无 provisioning profile 条件下 Keychain 不存在"不弹窗"方案。
 ///
 /// 威胁模型说明：明文 JSON + chmod 0600。同用户会话下其他 app 能读，和 legacy

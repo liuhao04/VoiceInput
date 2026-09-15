@@ -158,7 +158,7 @@ enum Config {
     private static let distributionBundleID = "com.voiceinput.mac"
 
     /// 启动时执行一次性迁移。凭证存储走 CredentialsStore 文件，
-    /// 完全不碰 macOS Keychain（原因见 CLAUDE.md "Keychain: Don't Use It"）。
+    /// 完全不碰 macOS Keychain（原因见 CredentialsStore.swift 顶部注释）。
     static func migrateOnLaunchIfNeeded() {
         migrateAsrModeFromLegacyURLIfNeeded()
         migratePersonalFromDistributionIfNeeded()

@@ -131,4 +131,4 @@ request 字段含义：
 - 非敏感配置（Resource ID、WebSocket URL）存 UserDefaults
 - 支持环境变量覆盖，便于 CI / 本地调试
 
-详见本项目 `Sources/VoiceInput/Config.swift` 和 `KeychainHelper.swift`，以及 `CLAUDE.md` 中 "Keychain Best Practices" 一节。
+详见本项目 `Sources/VoiceInput/Config.swift` 和 `CredentialsStore.swift`。
