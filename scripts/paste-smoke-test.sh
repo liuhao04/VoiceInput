@@ -6,12 +6,13 @@ source "$SCRIPT_DIR/app-target.sh"
 
 RESULT="/tmp/voiceinput_paste_smoke_result.json"
 INCLUDE_ITERM2=0
+INCLUDE_CHROMIUM=0
 RELAUNCH=1
 TARGET="distribution"
 
 usage() {
   cat <<'USAGE'
-Usage: ./scripts/paste-smoke-test.sh [--distribution|--personal|--target TARGET] [--include-iterm2] [--no-relaunch]
+Usage: ./scripts/paste-smoke-test.sh [--distribution|--personal|--target TARGET] [--include-iterm2] [--include-chromium] [--no-relaunch]
 
 Runs the installed app in --test-paste-smoke mode.
 
@@ -22,6 +23,10 @@ Default checks:
 Options:
   --include-iterm2  Also trigger the iTerm2 paste fallback path. This pastes
                    a no-newline marker into the current iTerm2 session.
+  --include-chromium
+                   Also paste into a Chrome for Testing contenteditable and
+                   assert the marker lands exactly once (regression guard for
+                   the 2026-09-15 double-insert bug). Needs Chrome for Testing.
   --no-relaunch     Do not reopen VoiceInput after the smoke test exits.
 USAGE
   voiceinput_target_usage
@@ -43,6 +48,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --include-iterm2)
       INCLUDE_ITERM2=1
+      shift
+      ;;
+    --include-chromium)
+      INCLUDE_CHROMIUM=1
       shift
       ;;
     --no-relaunch)
@@ -72,6 +81,9 @@ sleep 0.5
 args=(--test-paste-smoke)
 if [[ "$INCLUDE_ITERM2" -eq 1 ]]; then
   args+=(--include-iterm2)
+fi
+if [[ "$INCLUDE_CHROMIUM" -eq 1 ]]; then
+  args+=(--include-chromium)
 fi
 
 "$VOICEINPUT_EXE" "${args[@]}" &

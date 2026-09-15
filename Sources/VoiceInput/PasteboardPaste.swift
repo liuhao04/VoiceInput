@@ -57,6 +57,9 @@ enum PasteboardPaste {
     }
 
     /// 使用 Accessibility API 直接插入文本到焦点元素
+    ///
+    /// **只允许发出一次写入**。写入之后除非能证明"什么都没发生"，否则不得再走剪贴板，
+    /// 否则文本会插两次（见 `AXInsertion` 的注释）。
     private static func insertTextViaAccessibility(text: String, fallbackApp: NSRunningApplication?) {
         Log.log("[Paste] 尝试 AX API 直接插入")
 
@@ -121,120 +124,105 @@ enum PasteboardPaste {
 
         // 列出所有可用属性
         var attributes: CFArray?
-        if AXUIElementCopyAttributeNames(element, &attributes) == .success,
-           let attrArray = attributes as? [String] {
-            Log.log("[Paste] 可用属性 (\(attrArray.count)): \(attrArray.prefix(10).joined(separator: ", "))")
+        guard AXUIElementCopyAttributeNames(element, &attributes) == .success,
+              let attrNames = attributes as? [String] else {
+            Log.log("[Paste] 焦点元素属性列表读不出来，改走剪贴板")
+            fallbackToPasteboard(text: text, withRestore: true)
+            return
+        }
+        Log.log("[Paste] 可用属性 (\(attrNames.count)): \(attrNames.prefix(10).joined(separator: ", "))")
+
+        // --- 预检：写之前先确认这次写入"事后验证得了"，验证不了就根本不写 ---
+
+        // Chromium / WebKit 的 web 区域：AXSelectedText 写入必定返回成功且什么都不做
+        if AXInsertion.isWebAreaElement(attributeNames: attrNames) {
+            Log.log("[Paste] 焦点元素是 web 区域（有 text marker 属性），AX 写入无效，直接走剪贴板")
+            fallbackToPasteboard(text: text, withRestore: true)
+            return
         }
 
-        // 尝试方法 1: 直接插入到选中文本位置
-        var selectedRange: CFTypeRef?
-        let rangeResult = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &selectedRange)
+        guard attrNames.contains(kAXValueAttribute as String),
+              attrNames.contains(kAXSelectedTextAttribute as String) else {
+            Log.log("[Paste] 焦点元素不是可验证的文本元素（缺 AXValue / AXSelectedText），改走剪贴板")
+            fallbackToPasteboard(text: text, withRestore: true)
+            return
+        }
 
-        if rangeResult == .success, let range = selectedRange {
-            Log.log("[Paste] 获取到选中范围: \(range)")
-            // 使用 AXUIElementSetAttributeValue 插入文本
-            let insertResult = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
+        var settable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success,
+              settable.boolValue else {
+            Log.log("[Paste] AXSelectedText 不可写，改走剪贴板")
+            fallbackToPasteboard(text: text, withRestore: true)
+            return
+        }
 
-            if insertResult == .success {
-                Log.log("[Paste] 方法1: AXUIElementSetAttributeValue 返回成功")
+        // 基线值：既是验证的参照，也是"这个值是活的"的凭证。读不出来就没法验证，不写。
+        guard let baseline = stringAttribute(element, kAXValueAttribute) else {
+            Log.log("[Paste] AXValue 读不出来，写入后无法验证，改走剪贴板")
+            fallbackToPasteboard(text: text, withRestore: true)
+            return
+        }
+        Log.log("[Paste] 预检通过，基线长度: \(baseline.count)")
 
-                // 验证：等待一下，然后检查文本是否真的插入了
-                usleep(50000) // 50ms
-                var verifyValue: CFTypeRef?
-                if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &verifyValue) == .success,
-                   let value = verifyValue as? String {
-                    if value.contains(text) {
-                        Log.log("[Paste] ✅ AX API 插入成功 (方法1: selectedText) - 已验证")
-                        return
-                    } else {
-                        Log.log("[Paste] ⚠️  方法1: API 返回成功但验证失败，value=\"\(value.prefix(50))\", 尝试方法2")
-                    }
-                } else {
-                    Log.log("[Paste] ⚠️ 方法1: API 返回成功但无法验证，继续尝试其他插入方案")
-                }
-            } else {
-                Log.log("[Paste] 方法1失败: \(insertResult.rawValue), 错误描述: \(axErrorDescription(insertResult))")
+        // --- 唯一一次写入 ---
+        let insertResult = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
+        guard insertResult == .success else {
+            // 明确报错 = 什么都没发生，可以安全改走剪贴板
+            Log.log("[Paste] AX 写入失败: \(insertResult.rawValue), 错误描述: \(axErrorDescription(insertResult))，改走剪贴板")
+            fallbackToPasteboard(text: text, withRestore: true)
+            return
+        }
+
+        // 写入已经发出。从这里开始只有"证明没发生"才允许再插一次。
+        verifyInsertion(element: element, baseline: baseline, text: text)
+    }
+
+    /// 轮询回读，确认 AX 写入到底落没落地。
+    ///
+    /// 不能写完立刻读：实测 Chromium/Electron 写入后 0ms 回读仍是旧值、50ms 才刷新，
+    /// 立刻读必然误判成失败。轮询在主线程上异步做，不阻塞 UI。
+    private static func verifyInsertion(
+        element: AXUIElement,
+        baseline: String,
+        text: String,
+        deadline: Date? = nil
+    ) {
+        let deadline = deadline ?? Date().addingTimeInterval(AXInsertion.verifyBudget)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + AXInsertion.verifyInterval) {
+            let verdict = AXInsertion.verdict(
+                baseline: baseline,
+                current: stringAttribute(element, kAXValueAttribute),
+                inserted: text
+            )
+
+            if verdict == .confirmed {
+                Log.log("[Paste] ✅ AX API 插入成功 - 已验证")
+                return
             }
-        } else {
-            Log.log("[Paste] 无法获取选中范围: \(rangeResult.rawValue), 错误描述: \(axErrorDescription(rangeResult))")
-        }
 
-        // 尝试方法 2: 获取当前值并追加/替换
-        var currentValue: CFTypeRef?
-        let valueResult = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &currentValue)
-
-        if valueResult == .success {
-            let currentStr = (currentValue as? String) ?? ""
-            Log.log("[Paste] 获取到当前值，长度: \(currentStr.count)")
-
-            // 如果有选中文本范围，替换选中部分；否则追加到末尾
-            if rangeResult == .success,
-               let range = selectedRange,
-               CFGetTypeID(range) == AXValueGetTypeID() {
-                // CFTypeRef → AXValue: CFGetTypeID 已验证类型，cast 安全
-                let rangeValue = range as! AXValue
-                var cfRange = CFRange(location: 0, length: 0)
-                if AXValueGetValue(rangeValue, .cfRange, &cfRange) {
-                    let current = (currentValue as? String) ?? ""
-                    let start = current.index(current.startIndex, offsetBy: cfRange.location, limitedBy: current.endIndex) ?? current.startIndex
-                    let end = current.index(start, offsetBy: cfRange.length, limitedBy: current.endIndex) ?? start
-
-                    var newValue = current
-                    newValue.replaceSubrange(start..<end, with: text)
-
-                    let setResult = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, newValue as CFTypeRef)
-                    if setResult == .success {
-                        // 验证是否真的插入了
-                        var verifyValue: CFTypeRef?
-                        if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &verifyValue) == .success {
-                            let actualValue = (verifyValue as? String) ?? ""
-                            if actualValue == newValue {
-                                Log.log("[Paste] ✅ AX API 插入成功并验证 (方法2: 替换选中)")
-
-                                // 移动光标到插入文本的末尾
-                                let newLocation = cfRange.location + text.utf16.count
-                                var newRange = CFRange(location: newLocation, length: 0)
-                                if let newRangeValue = AXValueCreate(.cfRange, &newRange) {
-                                    AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, newRangeValue as CFTypeRef)
-                                }
-                                return
-                            } else {
-                                Log.log("[Paste] ⚠️ 方法2返回成功但验证失败：期望长度 \(newValue.count), 实际长度 \(actualValue.count)")
-                            }
-                        } else {
-                            Log.log("[Paste] ⚠️ 方法2返回成功但无法验证")
-                        }
-                    } else {
-                        Log.log("[Paste] 方法2失败: \(setResult.rawValue)")
-                    }
-                }
-            } else {
-                // 没有选中范围，尝试追加到末尾
-                let current = (currentValue as? String) ?? ""
-                let newValue = current + text
-
-                let setResult = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, newValue as CFTypeRef)
-                if setResult == .success {
-                    var verifyValue: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &verifyValue) == .success,
-                       let actualValue = verifyValue as? String,
-                       actualValue == newValue {
-                        Log.log("[Paste] ✅ AX API 插入成功并验证 (方法2: 追加)")
-                        return
-                    }
-                    Log.log("[Paste] ⚠️ 方法2追加返回成功但无法验证，继续 fallback")
-                } else {
-                    Log.log("[Paste] 方法2失败: \(setResult.rawValue)")
-                }
+            // 值还没动，且预算没花完：可能只是回读没刷新，继续等
+            if verdict == .unchanged, Date() < deadline {
+                verifyInsertion(element: element, baseline: baseline, text: text, deadline: deadline)
+                return
             }
+
+            // 唯一允许再插一次的出口
+            guard AXInsertion.isProvenNoOp(lastVerdict: verdict) else {
+                Log.log("[Paste] ⚠️ 无法证明这次 AX 写入没落地（\(verdict)），不重复粘贴，避免文本插两次")
+                return
+            }
+
+            Log.log("[Paste] AX 写入返回成功但 \(AXInsertion.verifyBudget)s 内文本一动没动，判定为空操作，改走剪贴板")
+            fallbackToPasteboard(text: text, withRestore: true)
         }
+    }
 
-        // 尝试方法 3: 检查是否支持 performAction
-        Log.log("[Paste] 尝试检查可用 actions（部分应用不支持）")
-
-        // 所有 AX 方法都失败或无法验证，使用系统粘贴作为最终可恢复 fallback。
-        Log.log("[Paste] ❌ AX API 未确认插入成功，fallback 到剪贴板方案（带恢复）")
-        fallbackToPasteboard(text: text, withRestore: true)
+    /// 读取字符串属性，读不到返回 nil
+    private static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value as? String
     }
 
     // MARK: - 剪贴板保存/恢复

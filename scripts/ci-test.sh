@@ -58,7 +58,11 @@ run_build_test() {
   local label="$1"
   echo "========== ${label}Swift 回归测试 =========="
   cd "$PROJECT_DIR"
-  if ! swift test 2>&1; then
+  # 测试包必须构建在 iCloud 之外：项目目录在 iCloud Drive，产物会被打上
+  # com.apple.FinderInfo 扩展属性，codesign 直接报
+  # "resource fork, Finder information, or similar detritus not allowed"。
+  # 只有 .xctest 这个 bundle 受影响，release 构建照旧在项目内。
+  if ! swift test --scratch-path /tmp/voiceinput-swift-test-build 2>&1; then
     echo "FAIL: Swift 回归测试未通过"
     exit 1
   fi

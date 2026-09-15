@@ -26,6 +26,7 @@ extension AppDelegate {
 
         let started = Date()
         let includeITerm2 = CommandLine.arguments.contains("--include-iterm2")
+        let includeChromium = CommandLine.arguments.contains("--include-chromium")
         var checks: [PasteSmokeCheck] = []
         let snapshot = savePasteSmokeClipboard()
         let baseline = "VOICEINPUT_SMOKE_CLIPBOARD_\(Int(Date().timeIntervalSince1970))"
@@ -56,18 +57,34 @@ extension AppDelegate {
                 self.finishPasteSmokeTest(checks: checks, started: started)
             }
 
-            if includeITerm2 {
-                self.runITerm2PasteSmokeTest {
-                    checks.append($0)
+            let runITerm2Check: () -> Void = {
+                if includeITerm2 {
+                    self.runITerm2PasteSmokeTest {
+                        checks.append($0)
+                        runFinalChecks()
+                    }
+                } else {
+                    checks.append(PasteSmokeCheck(
+                        name: "iterm2",
+                        status: "skipped",
+                        detail: "默认跳过；使用 --include-iterm2 会向当前 iTerm2 会话粘贴一段无换行测试文本"
+                    ))
                     runFinalChecks()
+                }
+            }
+
+            if includeChromium {
+                self.runChromiumPasteSmokeTest {
+                    checks.append($0)
+                    runITerm2Check()
                 }
             } else {
                 checks.append(PasteSmokeCheck(
-                    name: "iterm2",
+                    name: "chromium",
                     status: "skipped",
-                    detail: "默认跳过；使用 --include-iterm2 会向当前 iTerm2 会话粘贴一段无换行测试文本"
+                    detail: "默认跳过；使用 --include-chromium 会用 Chrome for Testing 打开本地页面验证「只插入一次」"
                 ))
-                runFinalChecks()
+                runITerm2Check()
             }
         }
     }
@@ -94,14 +111,150 @@ extension AppDelegate {
                     let content = self.readTextEditFrontDocument()
                     self.closeTextEditFrontDocument()
 
-                    if content.contains(marker) {
-                        completion(PasteSmokeCheck(name: "textedit", status: "pass", detail: "TextEdit 收到测试文本"))
-                    } else {
+                    // 断言"恰好一次"而不是"包含"：插入两次同样 contains，
+                    // 2026-09-15 的重复插入事故就是这么从冒烟测试底下溜过去的。
+                    let hits = AXInsertion.occurrences(of: marker, in: content)
+                    switch hits {
+                    case 1:
+                        completion(PasteSmokeCheck(name: "textedit", status: "pass", detail: "TextEdit 收到测试文本，出现 1 次"))
+                    case 0:
                         completion(PasteSmokeCheck(name: "textedit", status: "fail", detail: "TextEdit 未包含 marker，内容: \(content.prefix(80))"))
+                    default:
+                        completion(PasteSmokeCheck(name: "textedit", status: "fail", detail: "TextEdit 里 marker 出现 \(hits) 次，文本被重复插入"))
                     }
                 }
             }
         }
+    }
+
+    /// Chromium 回归守卫：往一个 contenteditable 粘一次，断言 marker **恰好出现一次**。
+    ///
+    /// 这是 2026-09-15「识别文字插入两次」事故的回归测试。事故成因不是粘贴失败，
+    /// 而是 AX 写入其实落了地、回读却还没刷新（实测写入后 0ms 读到旧值、50ms 才刷新），
+    /// 被判成"没插进去"又用 Cmd+V 粘了一遍。Claude Desktop 这类 Electron 应用的输入框
+    /// 走的就是 Chromium 这套 AX，用 Chrome for Testing 开一个本地页面即可无人值守复现。
+    private func runChromiumPasteSmokeTest(completion: @escaping (PasteSmokeCheck) -> Void) {
+        let browserPath = "/Applications/Google Chrome for Testing.app"
+        let exePath = browserPath + "/Contents/MacOS/Google Chrome for Testing"
+        guard FileManager.default.isExecutableFile(atPath: exePath) else {
+            completion(PasteSmokeCheck(name: "chromium", status: "skipped", detail: "未安装 Chrome for Testing，跳过"))
+            return
+        }
+
+        let marker = "VOICEINPUTSMOKECHROMIUM\(Int(Date().timeIntervalSince1970))"
+        Log.log("[PASTE-SMOKE] Chromium marker: \(marker)")
+
+        let fixture = "/tmp/voiceinput_test/paste-target.html"
+        let html = """
+        <!doctype html><meta charset="utf-8"><title>voiceinput paste target</title>
+        <div id="ed" contenteditable="true" style="border:1px solid #999;min-height:120px;padding:8px"></div>
+        <script>
+        const ed = document.getElementById('ed');
+        ed.focus();
+        const r = document.createRange(); r.selectNodeContents(ed); r.collapse(false);
+        const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+        </script>
+        """
+        do {
+            try FileManager.default.createDirectory(atPath: "/tmp/voiceinput_test", withIntermediateDirectories: true)
+            try html.write(toFile: fixture, atomically: true, encoding: .utf8)
+        } catch {
+            completion(PasteSmokeCheck(name: "chromium", status: "fail", detail: "写测试页面失败: \(error)"))
+            return
+        }
+
+        // 直接起可执行文件，不用 NSWorkspace 打开 .app bundle
+        //（打开 bundle URL 会触发 kTCCServiceSystemPolicyAppBundles 权限请求）
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: exePath)
+        process.arguments = [
+            "--user-data-dir=" + NSHomeDirectory() + "/.cache/voiceinput-paste-smoke",
+            "--no-first-run",
+            "--new-window",
+            "file://" + fixture,
+        ]
+        do {
+            try process.run()
+        } catch {
+            completion(PasteSmokeCheck(name: "chromium", status: "fail", detail: "启动 Chrome for Testing 失败: \(error)"))
+            return
+        }
+
+        let finish: (PasteSmokeCheck) -> Void = { check in
+            process.terminate()
+            completion(check)
+        }
+
+        // 进程要等一会儿才会注册进 workspace，不能在 run() 之后立刻取
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+            guard let browser = NSRunningApplication(processIdentifier: process.processIdentifier) else {
+                finish(PasteSmokeCheck(name: "chromium", status: "fail", detail: "无法获取浏览器进程"))
+                return
+            }
+
+            // Chromium 默认懒加载无障碍树：显式打开并等它真的建起来，
+            // 否则这条用例会退化成"走剪贴板兜底"，守不住 AX 那条路。
+            let appElement = AXUIElementCreateApplication(process.processIdentifier)
+            // AXEnhancedUserInterface 是 Chrome 认的开关，AXManualAccessibility 是 Electron 认的，两个都给
+            AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            browser.activate(options: [.activateIgnoringOtherApps])
+
+            self.waitForAccessibilityTree(pid: process.processIdentifier) { ready in
+                guard ready else {
+                    finish(PasteSmokeCheck(name: "chromium", status: "fail", detail: "Chromium 无障碍树没建起来，用例无效"))
+                    return
+                }
+                PasteboardPaste.paste(text: marker, activateTarget: browser)
+
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+                    let content = self.focusedElementValue(pid: process.processIdentifier)
+                    guard let content else {
+                        finish(PasteSmokeCheck(name: "chromium", status: "fail", detail: "读不回页面内容，无法判断插入次数"))
+                        return
+                    }
+
+                    let hits = AXInsertion.occurrences(of: marker, in: content)
+                    switch hits {
+                    case 1:
+                        finish(PasteSmokeCheck(name: "chromium", status: "pass", detail: "contenteditable 里 marker 恰好出现 1 次"))
+                    case 0:
+                        finish(PasteSmokeCheck(name: "chromium", status: "fail", detail: "marker 没插进去，内容: \(content.prefix(80))"))
+                    default:
+                        finish(PasteSmokeCheck(name: "chromium", status: "fail", detail: "marker 出现 \(hits) 次，文本被重复插入"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// 等目标进程的无障碍树可用（焦点元素取得到）
+    private func waitForAccessibilityTree(pid: pid_t, deadline: Date? = nil, completion: @escaping (Bool) -> Void) {
+        let deadline = deadline ?? Date().addingTimeInterval(10)
+        let appElement = AXUIElementCreateApplication(pid)
+        var focused: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focused) == .success {
+            completion(true)
+            return
+        }
+        guard Date() < deadline else {
+            completion(false)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            self.waitForAccessibilityTree(pid: pid, deadline: deadline, completion: completion)
+        }
+    }
+
+    /// 读目标进程焦点元素的 AXValue（冒烟测试用来核对插入结果）
+    private func focusedElementValue(pid: pid_t) -> String? {
+        let appElement = AXUIElementCreateApplication(pid)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let element = focused else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element as! AXUIElement, kAXValueAttribute as CFString, &value) == .success else { return nil }
+        return value as? String
     }
 
     private func runITerm2PasteSmokeTest(completion: @escaping (PasteSmokeCheck) -> Void) {
