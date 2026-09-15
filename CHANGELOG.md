@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 _Nothing yet._
 
+## [1.1.2] - 2026-09-15
+
+### Fixed
+- Recognized text was pasted **twice** in Electron/Chromium apps (Claude Desktop and the like). The app used to write the text through the Accessibility API and then immediately read the value back to check whether it landed. In Chromium that read-back is still stale at 0 ms and only refreshes after ~50 ms, so the write was judged a failure and the text was pasted a second time via Cmd+V. Insertion now happens at most once: the app checks up front that the write can be verified at all, polls the read-back instead of reading it once, and only falls back to the clipboard when it can prove nothing was written.
+- Removed the `AXValue` insertion path. It rewrote the whole field from a snapshot that, as the same measurements show, is routinely stale — which could silently drop text the user already had in the field.
+
 ## [1.1.1] - 2026-09-03
 
 ### Fixed
