@@ -115,16 +115,12 @@ buildServer.json
 # 多模型评测的原始响应（体积大、可重算，不入库；结果 JSONL 入库）
 data/model-eval/raw/
 
-# 多模型评测：内部研究工具，不进公开仓库。
-# 内部研究数据，不入库。
-
+# 多模型评测：内部研究工具与数据，不入库
 data/model-eval/
 scripts/model-eval/
 docs/multi-model-eval-plan.md
 
-# Agent 工作文档：内部研究笔记，不进公开仓库。
-# 内部笔记，不入库。
-
-
+# Agent 工作笔记与本机构建环境适配，不入库
 CLAUDE.md
 AGENTS.md
+scripts/local-env.sh
