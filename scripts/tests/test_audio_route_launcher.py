@@ -39,7 +39,7 @@ with open(pathlib.Path(os.environ['HOME'])/'signs','a') as f: f.write(str(p)+'\\
         (scripts/'audio-device-state.swift').write_bytes((ROOT/'scripts/audio-device-state.swift').read_bytes())
         (scripts/'audio-route-guard.py').write_bytes((ROOT/'scripts/audio-route-guard.py').read_bytes())
         (scripts/'app-target.sh').write_text('''voiceinput_reexec_on_host() { :; }
-voiceinput_configure_target() { VOICEINPUT_APP_PATH=/fake/VoiceInput.app; VOICEINPUT_EXE=/bin/true; }
+voiceinput_configure_target() { VOICEINPUT_APP_PATH=/fake/VoiceInput.app; VOICEINPUT_EXE=/usr/bin/true; }
 voiceinput_require_installed() { :; }
 ''')
         self.launcher=scripts/'e2e-test-audio-route.sh'
