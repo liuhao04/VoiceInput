@@ -7,7 +7,7 @@
 
 - 核心功能已完整：全局热键、流式语音识别、自动粘贴、实时预览、历史记录、文本替换
 - 文档齐全：中英文 README、CONTRIBUTING、CHANGELOG
-- CI/CD 已配置：GitHub Actions 自动构建和发布 DMG
+- 正式分发采用 Apple 公证的通用 DMG 和 Sparkle 签名更新，见[发布步骤](sparkle-updates.md#正式开放更新)
 - 代码质量良好：零 TODO/FIXME，完善的测试体系
 
 ---
@@ -16,10 +16,10 @@
 
 ### 1. 代码签名 + 公证（Notarization）
 
-- [ ] 注册 Apple Developer Program（$99/年），获取 Developer ID Application 证书
-- [ ] 在 GitHub Actions release.yml 中配置签名流程
-- [ ] 使用 `notarytool` 提交公证，生成 stapled DMG
-- [ ] 测试：从 GitHub Release 下载 DMG，确认无 Gatekeeper 拦截
+- [x] 注册 Apple Developer Program（$99/年），获取 Developer ID Application 证书
+- [x] 在 GitHub Actions release.yml 中配置签名流程
+- [x] 使用 `notarytool` 提交公证，生成 stapled DMG
+- [x] 从 [GitHub Release](https://github.com/liuhao04/VoiceInput/releases/tag/build-308) 下载 DMG，确认 Gatekeeper 接受带下载隔离标记的应用
 
 **为什么必须做：** 没有签名公证，普通用户下载后会看到"无法验证开发者"弹窗，大部分人会直接放弃。
 
@@ -40,7 +40,7 @@
 ### 3. 自动更新（Sparkle）
 
 - [x] Developer ID 版已接入 Sparkle 2，已用两个公证构建完成应用内升级。见[可复用的接入与验收说明](sparkle-updates.md)。
-- [ ] 正式发布签名的更新列表，并验证公开下载地址。
+- [x] 正式发布[签名更新列表](../updates/appcast.xml)，并验证公开下载地址。
 
 ### 4. Homebrew Cask
 
