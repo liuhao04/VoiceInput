@@ -94,9 +94,7 @@ enum CorrectionError: Error, Equatable {
     case empty
     /// 模型返回的内容明显不是"修正后的原文"（例如答非所问、长篇解释）
     case implausible
-    /// 长度护栏：修正结果相对原文的字数变化超过阈值（产品方案 §4.3 第 2 条）。
-    /// 与 `.implausible` 的区别：`.implausible` 拦的是"离谱"（答非所问、大段解释），
-    /// 这条拦的是"过头"（改动幅度超出正常纠错/排版范围，可能悄悄删了不该删的内容）。
+    /// 长度护栏只拦异常增长；非空缩短结果交给用户通过 diff 审阅。
     case lengthOutOfRange
 
     var userMessage: String {
@@ -108,8 +106,23 @@ enum CorrectionError: Error, Equatable {
         case .insufficientBalance: return "修正服务余额不足，请到服务商控制台充值"
         case .badStatus(let code, _): return "修正服务返回错误（\(code)）"
         case .malformed, .empty, .implausible: return "修正结果异常"
-        case .lengthOutOfRange: return "修正结果长度变化过大，已用原文"
+        case .lengthOutOfRange: return "修正结果增长过多，已保留原文"
         }
+    }
+}
+
+/// Explicit request snapshot lets Settings test a draft without changing live configuration.
+struct CorrectionRequestConfiguration {
+    let service: CorrectionService
+    let model: String
+    let apiKey: String
+    let timeout: Double
+    let removeFillers: Bool
+
+    static var current: Self {
+        Self(service: Config.correctionService, model: Config.correctionModelID,
+             apiKey: Config.correctionAPIKey, timeout: Config.correctionTimeout,
+             removeFillers: Config.correctionRemoveFillers)
     }
 }
 
@@ -146,6 +159,10 @@ final class TextCorrector {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: cfg)
+    }
+
+    init(session: URLSession) {
+        self.session = session
     }
 
     // MARK: - Prompt 构建（纯函数，可单测）
@@ -187,10 +204,12 @@ final class TextCorrector {
 
 
             【口语清理】
-            - 去掉口头禅和语气词（呃、那个、就是说、然后呢…），以及说话时的自我打断和重复起头。
-              例：「我希望它一旦处于，一旦切换到非 busy 状态」→「我希望它一旦切换到非 busy 状态」。
-            - **只删不改**：不要换成别的说法、不要润色成书面语、不要改变原意和语气。
+            - 输出最终要表达的一版通顺口述：清理迟疑、重复起头、自我打断，以及已被后半句替代的残句；合并重复成分，必要时只调整局部语序和连接词。
+            - 明确自我更正只保留最后确定的说法，不保留已经作废的试探过程。例如「选红色，不，选蓝色」整理为「选蓝色」。
+            - 尚未决定不能替用户拍板。例如「红色还是蓝色，我再想想」必须保留两个选项和不确定性。
+            - 强调、对比、列举、否定、条件、数量、先后顺序及等待确认等操作限制必须保留；不要把讨论变成执行指令。
             - 「那个」「这个」当指示代词用时（那个文件、这个项目）是实词，必须保留。
+            - 不要全文润色、改成书面语或改变原意和语气。不流畅不等于有内容可删；缺失的对象或动作不得靠猜测补齐。
             """
             : """
 
@@ -203,6 +222,15 @@ final class TextCorrector {
         你是语音识别结果的校对员。用户通过语音口述产生了一段文本，你要修正识别错误并整理排版。
 
         \(correctness)\(fillers)
+
+        【纠错依据】
+        - 先判断本句已有的信息，再参考最近输入与专名词典。最近输入可能是其他话题或含识别错误，不能当成确定答案。
+        - 替换实词必须同时有读音或字形接近的依据，以及本句语义支持；仅仅让句子更通顺、更符合常识，不是替换依据。
+        - 专名词典只提供候选拼写，不是强制替换指令。复合词中只有一部分匹配时，不得把其余部分也改成词典里的内容。
+        - 找不到足够依据时保留原词；不要把不明确的词扩展成自己猜测的具体概念，不要编造缺失的动作、对象、原因或确认条件。
+        - 普通名词的对象或含义尚不明确时，保持其原有词形和模糊性；不能为了让句子完整、专业或顺口而给名词补字。清理口述残句不等于补全没有说出的实词。
+          例如「这个点还没定」不能擅自扩成「这个时间点还没定」；「处理这批料」不能擅自扩成「处理这批资料」。这些扩写虽然通顺，却新增了原文没有确定的信息。
+        - 在输出前核对每处实词替换：无法说明读音或字形依据及当前句意支持的，撤回这处替换。只输出文本，不输出核对过程。
 
         【排版】
         - 句内按语义补齐逗号、顿号等标点。
@@ -231,8 +259,9 @@ final class TextCorrector {
             .filter { !$0.isEmpty }
         if !nouns.isEmpty {
             parts.append("""
-            以下是该用户声明的专有名词。本次文本里出现读音相近但写错的地方，按这里的写法改。
+            以下仅是用户可能使用的专名候选，不表示本次文本提到了它们。只有读音或字形接近且本句语义支持时才参考其拼写。
             注意：词表里的词未必出现在本次文本中，**不要为了用上它们而改变原意**。
+            只匹配复合词的一部分不能套用整个专名；没有可靠候选就保留原词，不用词典补全缺失内容。
             <专名词典>
             \(nouns.joined(separator: "\n"))
             </专名词典>
@@ -253,7 +282,7 @@ final class TextCorrector {
         }
 
         parts.append("""
-        请修正下面这段文本，只输出修正后的结果：
+        请按系统要求纠错和整理下面这段口述；无法确定的实词保留原样，不猜测补全。只输出结果：
         <待修正>
         \(text)
         </待修正>
@@ -290,7 +319,7 @@ final class TextCorrector {
 
     // MARK: - 响应解析（纯函数，可单测）
 
-    /// 长度护栏的容忍比例：修正结果字数相对原文变化超过这个比例就判定异常（产品方案 §4.3 第 2 条）。
+    /// 增长护栏：超过这个比例的新增内容仍拒绝。缩短不能仅凭字数判错，交给 diff 审阅。
     static let lengthGuardRatio: Double = 0.30
 
     /// 绝对字数下限：变化字数不超过这个值时，不管百分比多高都放行。
@@ -299,10 +328,10 @@ final class TextCorrector {
     /// 符合"本地只做确定性处理"的通则，不涉及任何语义判断。
     static let lengthGuardMinDelta: Int = 3
 
-    /// 纯函数：判断长度变化是否超出护栏。可单测，不依赖网络响应结构。
+    /// 纯函数：判断增长是否超出护栏。不判断缩短是否合理，也不授权自动采用结果。
     static func lengthOutOfGuard(original: Int, corrected: Int) -> Bool {
         guard original > 0 else { return false }
-        let delta = abs(corrected - original)
+        let delta = corrected - original
         guard delta > lengthGuardMinDelta else { return false }
         let ratio = Double(delta) / Double(original)
         return ratio > lengthGuardRatio
@@ -312,8 +341,8 @@ final class TextCorrector {
     ///
     /// 两层拦截，拦的是两类不同的问题：
     /// - `.implausible`：模型明显没在做校对（答非所问、长篇解释），量级远超正常修正。
-    /// - `.lengthOutOfRange`：改动幅度超出 ±30% 护栏，可能悄悄删了不该删的内容，
-    ///   或者塞了不该塞的内容——即使没到"离谱"的程度也要拦（产品方案 §4.3 第 2 条）。
+    /// - `.lengthOutOfRange`：超过 30% 且多于 3 字的增长，可能塞入了原文没有的内容。
+    /// 非空缩短不在这里拒绝：口述去重也可能显著缩短，是否误删由用户看 diff 决定。
     static func parseResponse(_ data: Data, originalText: String) -> Result<String, CorrectionError> {
         guard
             let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -344,10 +373,12 @@ final class TextCorrector {
         }
         // 模型答非所问（写了一大段解释）时长度会离谱地膨胀，直接判废用原文
         if cleaned.count > max(originalText.count * 2 + 40, 80) {
+            Log.log("[Correct] 拒绝异常增长 原文\(originalText.count)字→候选\(cleaned.count)字 候选: \(forLog(cleaned))")
             return .failure(.implausible)
         }
-        // ±30% 长度护栏：没到"离谱"但改动幅度仍超出正常纠错/排版范围
+        // 只拦异常增长；缩短后的非空文本返回面板显示 diff，不自动插入。
         if lengthOutOfGuard(original: originalText.count, corrected: cleaned.count) {
+            Log.log("[Correct] 增长护栏拒绝 原文\(originalText.count)字→候选\(cleaned.count)字 候选: \(forLog(cleaned))")
             return .failure(.lengthOutOfRange)
         }
         return .success(cleaned)
@@ -447,10 +478,27 @@ final class TextCorrector {
             return {}
         }
 
-        let service = Config.correctionService
-        let model = Config.correctionModelID
-        let timeout = Config.correctionTimeout
-        let apiKey = Config.correctionAPIKey
+        return correct(text: text, context: context, properNouns: properNouns,
+                       configuration: .current, completion: completion)
+    }
+
+    /// Settings probes call this overload with synthetic text and an explicit draft.
+    @discardableResult
+    func correct(
+        text: String,
+        context: [String],
+        properNouns: [String] = [],
+        configuration: CorrectionRequestConfiguration,
+        completion: @escaping (Result<String, CorrectionError>) -> Void
+    ) -> () -> Void {
+        let service = configuration.service
+        let model = configuration.model
+        let timeout = configuration.timeout
+        let apiKey = configuration.apiKey
+        guard !apiKey.isEmpty else {
+            DispatchQueue.main.async { completion(.failure(.notConfigured)) }
+            return {}
+        }
 
         guard let url = URL(string: service.baseURL + "/chat/completions") else {
             DispatchQueue.main.async { completion(.failure(.notConfigured)) }
@@ -464,7 +512,7 @@ final class TextCorrector {
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         let body = Self.buildRequestBody(
             model: model, text: text, context: context,
-            properNouns: properNouns, removeFillers: Config.correctionRemoveFillers
+            properNouns: properNouns, removeFillers: configuration.removeFillers
         )
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
             DispatchQueue.main.async { completion(.failure(.malformed)) }

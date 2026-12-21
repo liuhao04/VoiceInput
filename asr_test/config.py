@@ -5,6 +5,7 @@
 """
 import json
 import os
+import platform
 from pathlib import Path
 
 
@@ -14,9 +15,12 @@ def _credential_candidates() -> list[Path]:
     if explicit:
         paths.append(Path(explicit).expanduser())
 
-    app_support = Path.home() / "Library" / "Application Support"
-    # Personal 优先：这是开发机日常使用版本；Distribution 作为兜底。
-    paths.append(app_support / "VoiceInput Personal" / "credentials.json")
+    host_home = Path.home()
+    if platform.system() == "Linux" and os.environ.get("USER"):
+        # The app runs on the macOS host; the VM's HOME has no app credentials.
+        host_home = Path("/Users") / os.environ["USER"]
+    app_support = host_home / "Library" / "Application Support"
+    # Distribution is the maintained build. Personal requires an explicit path.
     paths.append(app_support / "VoiceInput" / "credentials.json")
     return paths
 

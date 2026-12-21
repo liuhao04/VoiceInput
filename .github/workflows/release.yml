@@ -104,7 +104,8 @@ jobs:
 
     - name: Sign App Bundle
       run: |
-        codesign --deep --force --options runtime \
+        bash scripts/embed-sparkle.sh "$PWD/.build" "$PWD/VoiceInput.app" "Developer ID Application"
+        codesign --force --options runtime \
           --sign "Developer ID Application" \
           --entitlements VoiceInput.entitlements \
           VoiceInput.app

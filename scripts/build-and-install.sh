@@ -18,6 +18,7 @@
 #   --personal-only       仅装 Personal 版
 #   --personal            额外也装 Personal 版
 #   --both                两个都装
+#   --skip-testflight     只在本机安装
 #
 # 正式分发 DMG（签名+公证）请用 ./scripts/build-dmg.sh
 
@@ -32,6 +33,7 @@ INSTALL_PERSONAL=false
 INSTALL_DISTRIBUTION=true
 for arg in "$@"; do
     case "$arg" in
+        --skip-testflight)    : ;; # compatible with older test scripts
         --personal-only)      INSTALL_PERSONAL=true;  INSTALL_DISTRIBUTION=false ;;
         --personal)           INSTALL_PERSONAL=true ;;
         --distribution-only)  INSTALL_PERSONAL=false; INSTALL_DISTRIBUTION=true ;;
@@ -92,24 +94,62 @@ if [ "$SIGNING_DISABLED" != true ] && [ -z "$SIGN_IDENTITY_EFFECTIVE" ]; then
     exit 1
 fi
 
+if $INSTALL_DISTRIBUTION; then
+    if $SIGNING_DISABLED || [[ "$SIGN_IDENTITY_EFFECTIVE" != "Developer ID Application:"* ]]; then
+        echo "Distribution requires a Developer ID Application identity." >&2
+        exit 1
+    fi
+    if host_exec test -d "$DIST_APP_PATH/Contents/_MASReceipt" || {
+        host_exec test -d "$DIST_APP_PATH/Contents" && ! host_exec test -w "$DIST_APP_PATH/Contents";
+    }; then
+        echo "Migrate the existing installation in place using a notarized Developer ID build before updating." >&2
+        exit 1
+    fi
+fi
+
 # 每次 build 自动递增 CFBundleVersion（构建号），便于区分版本
 PLIST="$PROJECT_DIR/Info.plist"
-CURRENT=$(plistbuddy -c "Print :CFBundleVersion" "$PLIST" 2>/dev/null || echo "0")
-NEXT=$((CURRENT + 1))
-plistbuddy -c "Set :CFBundleVersion $NEXT" "$PLIST"
-echo "Version: $(plistbuddy -c "Print :CFBundleShortVersionString" "$PLIST").$NEXT (build $NEXT)"
+VOICEINPUT_BUILD_DIR="${VOICEINPUT_BUILD_DIR:-$PROJECT_DIR/.build}"
+source "$SCRIPT_DIR/app-target.sh"
+if [[ -z "${VOICEINPUT_QUEUED_VERSION:-}" ]]; then
+    CURRENT=$(plistbuddy -c "Print :CFBundleVersion" "$PLIST" 2>/dev/null || echo "0")
+    # Another local checkout/agent may have installed a newer build. Do not reuse
+    # that number when switching back to this checkout.
+    for installed_path in "$DIST_APP_PATH" "$APP_PATH"; do
+        [ "$installed_path" != "$DIST_APP_PATH" ] || $INSTALL_DISTRIBUTION || continue
+        [ "$installed_path" != "$APP_PATH" ] || $INSTALL_PERSONAL || continue
+        INSTALLED=$(plistbuddy -c "Print :CFBundleVersion" "$installed_path/Contents/Info.plist" 2>/dev/null || echo "0")
+        case "$INSTALLED" in ''|*[!0-9]*) continue ;; esac
+        if [ "$INSTALLED" -gt "$CURRENT" ]; then CURRENT="$INSTALLED"; fi
+    done
+    NEXT=$((CURRENT + 1))
+    plistbuddy -c "Set :CFBundleVersion $NEXT" "$PLIST"
+    echo "Version: $(plistbuddy -c "Print :CFBundleShortVersionString" "$PLIST") (build $NEXT)"
 
-echo "Building release..."
-swift build -c release
+    # Allow a local cache outside iCloud when FileProvider locks generated build files.
+    # This changes only intermediate artifacts, never the installed app path or identity.
+    echo "Building release..."
+    swift build -c release --scratch-path "$VOICEINPUT_BUILD_DIR"
+
+    # Re-enter just the replacement phase after admission, without a second bump.
+    export VOICEINPUT_QUEUED_VERSION="$NEXT"
+fi
+voiceinput_desktop_phase "$MAC_HOME" "VoiceInput · Install" "$SCRIPT_DIR/build-and-install.sh" "$@"
+if [[ "$(plistbuddy -c "Print :CFBundleVersion" "$PLIST")" != "$VOICEINPUT_QUEUED_VERSION" ]]; then
+    echo "Build changed while waiting for the desktop" >&2
+    exit 1
+fi
+unset VOICEINPUT_QUEUED_VERSION
 
 sign_bundle() {
     local bundle="$1"
+    ( source "$SCRIPT_DIR/embed-sparkle.sh" "$VOICEINPUT_BUILD_DIR" "$bundle" "${SIGN_IDENTITY_EFFECTIVE:-none}" )
     if [ "$SIGNING_DISABLED" = true ]; then
         echo "  Code signing explicitly skipped for $bundle"
         return 0
     fi
     echo "  Signing $bundle with: $SIGN_IDENTITY_EFFECTIVE"
-    codesign --deep --force --options runtime --sign "$SIGN_IDENTITY_EFFECTIVE" --entitlements "$ENTITLEMENTS" "$bundle"
+    codesign --force --options runtime --sign "$SIGN_IDENTITY_EFFECTIVE" --entitlements "$ENTITLEMENTS" "$bundle"
 }
 
 # ---------- Personal 版 ----------
@@ -132,7 +172,7 @@ if [ "$INSTALL_PERSONAL" = true ]; then
     mkdir -p "$APP_PATH/Contents/Resources"
 
     # 只替换可执行文件和 Info.plist
-    cp "$PROJECT_DIR/.build/release/VoiceInput" "$APP_PATH/Contents/MacOS/"
+    cp "$VOICEINPUT_BUILD_DIR/release/VoiceInput" "$APP_PATH/Contents/MacOS/"
     cp "$PROJECT_DIR/Info.plist" "$APP_PATH/Contents/Info.plist"
     # Personal 版改写 bundle ID 和显示名（不污染源 plist）
     plistbuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP_PATH/Contents/Info.plist"
@@ -187,7 +227,7 @@ if [ "$INSTALL_DISTRIBUTION" = true ]; then
     fi
 
     # 只替换可执行文件和 Info.plist（保留 bundle 路径以保留 TCC 权限）
-    host_exec cp "$PROJECT_DIR/.build/release/VoiceInput" "$DIST_APP_PATH/Contents/MacOS/VoiceInput"
+    host_exec cp "$VOICEINPUT_BUILD_DIR/release/VoiceInput" "$DIST_APP_PATH/Contents/MacOS/VoiceInput"
     host_exec cp "$PROJECT_DIR/Info.plist" "$DIST_APP_PATH/Contents/Info.plist"
     plistbuddy -c "Set :CFBundleIdentifier com.voiceinput.mac" "$DIST_APP_PATH/Contents/Info.plist"
     plistbuddy -c "Set :CFBundleName VoiceInput" "$DIST_APP_PATH/Contents/Info.plist"

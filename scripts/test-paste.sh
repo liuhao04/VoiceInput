@@ -5,6 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/app-target.sh"
 
+ORIGINAL_ARGS=("$@")
 TARGET="distribution"
 INCLUDE_ITERM2=0
 
@@ -25,6 +26,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+voiceinput_reexec_on_host "$SCRIPT_DIR/test-paste.sh" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
 voiceinput_configure_target "$TARGET"
 
 echo "测试自动粘贴功能"

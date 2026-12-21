@@ -4,6 +4,7 @@
 支持：本地 WAV、麦克风录音、真实语音样本（--demo）、或静音测试连接。
 """
 import argparse
+import hashlib
 import gzip
 import json
 import os
@@ -13,6 +14,7 @@ import threading
 import time
 import uuid
 import wave
+from pathlib import Path
 
 try:
     import websocket
@@ -301,18 +303,22 @@ def fetch_demo_audio():
     """从国内可访问的地址下载一条真实语音 WAV，转为 16kHz 单声道 PCM，返回 (pcm_bytes, 描述)。"""
     from urllib.request import urlopen
     from urllib.error import URLError
-    tmp = os.path.join(os.path.dirname(__file__) or ".", "_demo_sample.wav")
+    cache_dir = Path(__file__).resolve().parents[1] / "data" / "test-fixtures"
+    cache_dir.mkdir(parents=True, exist_ok=True)
     last_err = None
     for url in DEMO_WAV_URLS:
+        tmp = cache_dir / (hashlib.sha256(url.encode()).hexdigest() + ".wav")
         try:
-            print("[Demo] 正在下载样本:", url)
-            with urlopen(url, timeout=15) as r:
-                data = r.read()
-            if not data:
-                continue
-            with open(tmp, "wb") as f:
-                f.write(data)
-            with wave.open(tmp, "rb") as f:
+            if not tmp.is_file():
+                print("[Demo] 正在下载样本:", url)
+                with urlopen(url, timeout=15) as r:
+                    data = r.read()
+                if not data:
+                    continue
+                tmp.write_bytes(data)
+            else:
+                print("[Demo] 使用本地缓存:", tmp.name)
+            with wave.open(str(tmp), "rb") as f:
                 rate = f.getframerate()
                 nch = f.getnchannels()
                 width = f.getsampwidth()
@@ -324,12 +330,6 @@ def fetch_demo_audio():
         except (URLError, OSError, wave.Error) as e:
             last_err = e
             continue
-        finally:
-            if os.path.isfile(tmp):
-                try:
-                    os.remove(tmp)
-                except Exception:
-                    pass
     print("所有样本地址均下载失败，请检查网络或使用 --wav 指定本地文件", file=sys.stderr)
     if last_err:
         print("最后错误:", last_err, file=sys.stderr)

@@ -37,12 +37,13 @@ run_asr_test() {
   local label="$1"
   echo "========== ${label}Python 协议测试（真实语音） =========="
   cd "$ASR_TEST_DIR"
-  if [[ ! -d .venv ]]; then
-    python3 -m venv .venv
+  local venv_dir=".venv-$(uname -s | tr '[:upper:]' '[:lower:]')"
+  if [[ ! -x "$venv_dir/bin/python" ]]; then
+    python3 -m venv "$venv_dir"
   fi
-  source .venv/bin/activate
-  pip install -q -r requirements.txt 2>/dev/null || true
-  pip install -q websocket-client numpy 2>/dev/null || true
+  source "$venv_dir/bin/activate"
+  python3 -m pip install -q -r requirements.txt
+  python3 -m unittest discover -s . -p test_config.py
   if ! python3 test_volc_asr.py --demo 2>&1 | tee /tmp/voiceinput_asr_log.txt; then
     echo "FAIL: Python ASR 测试未通过"
     exit 1
@@ -58,6 +59,7 @@ run_build_test() {
   local label="$1"
   echo "========== ${label}Swift 回归测试 =========="
   cd "$PROJECT_DIR"
+  "$SCRIPT_DIR/test-audio-recovery.sh"
   # 测试包必须构建在 iCloud 之外：项目目录在 iCloud Drive，产物会被打上
   # com.apple.FinderInfo 扩展属性，codesign 直接报
   # "resource fork, Finder information, or similar detritus not allowed"。

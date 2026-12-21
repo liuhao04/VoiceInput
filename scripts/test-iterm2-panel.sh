@@ -1,4 +1,6 @@
 #!/bin/bash
+source "$(dirname "${BASH_SOURCE[0]}")/app-target.sh" || exit $?
+voiceinput_reexec_on_host "${BASH_SOURCE[0]}" "$@"
 # iTerm2 面板定位自动化测试
 
 set -e

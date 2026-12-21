@@ -3,6 +3,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/app-target.sh"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 GREEN='\033[0;32m'
@@ -59,7 +60,7 @@ echo -e "${YELLOW}════════════════════�
 
 # 测试 1: 构建
 echo -e "${BLUE}[1/12]${NC} 构建测试..."
-if ./scripts/build-and-install.sh > "$RESULTS_DIR/build.log" 2>&1; then
+if ./scripts/build-and-install.sh --skip-testflight > "$RESULTS_DIR/build.log" 2>&1; then
     VERSION=$(head -1 "$RESULTS_DIR/build.log" | grep -oE 'Version: [0-9.]+' | cut -d' ' -f2)
     record_test "构建" "pass" "版本: $VERSION"
 else
@@ -151,7 +152,7 @@ fi
 
 # 测试 7: 截图测试
 echo -e "${BLUE}[7/12]${NC} 截图测试..."
-screencapture -x "$RESULTS_DIR/screenshot_full.png" 2>/dev/null || true
+voiceinput_desktop_command screencapture -x "$RESULTS_DIR/screenshot_full.png"
 if [ -f "$RESULTS_DIR/screenshot_full.png" ]; then
     SIZE=$(stat -f%z "$RESULTS_DIR/screenshot_full.png" 2>/dev/null || echo "0")
     if [ "$SIZE" -gt 10000 ]; then
@@ -447,7 +448,7 @@ echo -e "${CYAN}║${NC}  日志: ${BLUE}$RESULTS_DIR/${NC}"
 echo -e "${CYAN}╚════════════════════════════════════════════════════════╝${NC}"
 
 # 打开报告
-open "$HTML_REPORT"
+voiceinput_desktop_command open "$HTML_REPORT"
 
 # 通知
 if [ $FAIL_COUNT -eq 0 ]; then

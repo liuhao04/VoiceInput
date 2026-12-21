@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+source "$(dirname "${BASH_SOURCE[0]}")/app-target.sh" || exit $?
+voiceinput_reexec_on_host "${BASH_SOURCE[0]}" "$@"
 set -e
 
 echo "=== VoiceInput 面板编辑功能测试 ==="

@@ -3,6 +3,10 @@
 视觉测试脚本：通过截图和 OCR 验证 VoiceInput app 的 UI 状态
 """
 
+if __name__ == '__main__':
+    from desktop_phase import guard_ui
+    guard_ui()
+
 import os
 import sys
 import time

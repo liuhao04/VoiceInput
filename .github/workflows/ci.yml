@@ -16,8 +16,8 @@ jobs:
     - name: Print toolchain
       run: swift --version && xcodebuild -version
 
-    - name: Build
-      run: swift build -c release
+    - name: Swift regression tests and release build
+      run: ./scripts/ci-test.sh --build-only
 
     - name: Run Live ASR Protocol Test
       env:

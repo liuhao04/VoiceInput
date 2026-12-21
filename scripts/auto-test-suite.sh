@@ -3,6 +3,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/app-target.sh"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TEST_RESULTS_DIR="/tmp/voiceinput_test_results"
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
@@ -99,7 +100,7 @@ EOF
 take_screenshot() {
     local name="$1"
     local output="$TEST_RESULTS_DIR/screenshots/${TIMESTAMP}_${name}.png"
-    screencapture -x "$output" 2>/dev/null || true
+    voiceinput_desktop_command screencapture -x "$output" || return $?
     echo "$output"
 }
 
@@ -152,7 +153,7 @@ cd "$PROJECT_DIR"
 
 # ==================== 测试 3: 安装与版本显示测试 ====================
 echo -e "\n${YELLOW}[测试 3/7]${NC} 安装与版本显示测试..."
-./scripts/build-and-install.sh 2>&1 | tee /tmp/voiceinput_install.log
+./scripts/build-and-install.sh --skip-testflight 2>&1 | tee /tmp/voiceinput_install.log
 sleep 2
 
 # 等待 app 启动
@@ -209,7 +210,7 @@ echo -e "\n${YELLOW}[测试 5/7]${NC} 菜单栏交互测试..."
 
 # 确保 app 在运行
 if ! pgrep -x VoiceInput > /dev/null; then
-    open "/Applications/VoiceInput.app"
+    voiceinput_desktop_command open "/Applications/VoiceInput.app"
     sleep 2
 fi
 
@@ -265,7 +266,7 @@ end tell
 ' 2>/dev/null || echo "无法查询")
 
 # 检查辅助功能权限
-ACCESSIBILITY_CHECK=$(osascript -e '
+ACCESSIBILITY_CHECK=$(voiceinput_desktop_command osascript -e '
 tell application "System Events"
     try
         keystroke "test" using command down
@@ -309,7 +310,7 @@ EOF
 echo -e "\n${BLUE}测试报告已生成: $REPORT_FILE${NC}"
 
 # 自动打开报告
-open "$REPORT_FILE"
+voiceinput_desktop_command open "$REPORT_FILE"
 
 # 返回退出码
 if [ $FAILED_TESTS -eq 0 ]; then

@@ -31,8 +31,8 @@ done
 voiceinput_configure_target "$TARGET"
 
 RESULT_JSON="/tmp/voiceinput_e2e_result.json"
-DEMO_WAV="/tmp/voiceinput_demo.wav"
-DEMO_PCM="/tmp/voiceinput_demo.pcm"
+DEMO_WAV="$PROJECT_DIR/data/test-fixtures/nls-sample-16k.wav"
+DEMO_PCM="$PROJECT_DIR/data/test-fixtures/nls-sample-16k.pcm"
 DEMO_URL="https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20230223/hvow/nls-sample-16k.wav"
 
 cd "$PROJECT_DIR"
@@ -40,12 +40,24 @@ cd "$PROJECT_DIR"
 echo "[E2E] 1. 准备目标 app..."
 voiceinput_print_target
 if [[ "$BUILD" -eq 1 ]]; then
-  "$SCRIPT_DIR/build-and-install.sh" "$VOICEINPUT_BUILD_FLAG"
+  "$SCRIPT_DIR/build-and-install.sh" --skip-testflight "$VOICEINPUT_BUILD_FLAG"
 fi
+voiceinput_reexec_on_host "$SCRIPT_DIR/e2e-test-app.sh" "--$TARGET" --skip-build
 voiceinput_require_installed
 
+cleanup() {
+  if [[ -n "${E2E_PID:-}" ]]; then kill "$E2E_PID" 2>/dev/null || true; fi
+  rm -f /tmp/voiceinput_e2e_requested /tmp/voiceinput_e2e_audio_path
+  open "$VOICEINPUT_APP_PATH"
+}
+trap cleanup EXIT
+
 echo "[E2E] 2. 下载测试用语音样本并转为 PCM..."
-curl -sSL --connect-timeout 10 "$DEMO_URL" -o "$DEMO_WAV" || { echo "下载失败"; exit 1; }
+mkdir -p "$(dirname "$DEMO_WAV")"
+if [[ ! -s "$DEMO_WAV" ]]; then
+  curl -fSL --connect-timeout 10 --max-time 60 "$DEMO_URL" -o "$DEMO_WAV.part"
+  mv "$DEMO_WAV.part" "$DEMO_WAV"
+fi
 test -s "$DEMO_WAV" || { echo "样本为空"; exit 1; }
 python3 -c "
 import wave
@@ -75,7 +87,9 @@ for _ in $(seq 1 60); do
   if [[ -f "$RESULT_JSON" ]]; then break; fi
   if ! kill -0 "$E2E_PID" 2>/dev/null; then break; fi
 done
+kill "$E2E_PID" 2>/dev/null || true
 wait "$E2E_PID" 2>/dev/null || true
+E2E_PID=""
 
 echo "[E2E] 5. 检查结果..."
 if [[ ! -f "$RESULT_JSON" ]]; then

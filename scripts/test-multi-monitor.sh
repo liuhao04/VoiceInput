@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/app-target.sh"
+ORIGINAL_ARGS=("$@")
 
 TARGET="distribution"
 while [[ $# -gt 0 ]]; do
@@ -17,6 +18,7 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+voiceinput_reexec_on_host "$SCRIPT_DIR/test-multi-monitor.sh" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
 voiceinput_configure_target "$TARGET"
 
 echo "=== 多显示器面板定位测试 ==="

@@ -35,6 +35,16 @@ final class TextReplacer {
         }
     }
 
+    /// Settings commits to disk before publishing new live rules.
+    func commit(_ newRules: [ReplaceRule], to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+        let data = try encoder.encode(newRules)
+        try data.write(to: url, options: .atomic)
+        Config.replaceRulesFilePath = url.path
+        rules = newRules
+    }
+
     /// 保存当前规则到文件
     func save() {
         let path = Config.replaceRulesFilePath

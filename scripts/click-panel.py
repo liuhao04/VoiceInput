@@ -2,6 +2,10 @@
 """
 查找 VoiceInput 面板窗口并点击中心位置
 """
+if __name__ == '__main__':
+    from desktop_phase import guard_ui
+    guard_ui()
+
 import Quartz
 import subprocess
 import sys

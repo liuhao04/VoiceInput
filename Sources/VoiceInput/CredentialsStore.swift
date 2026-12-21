@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// 凭证存储：`~/Library/Application Support/<CFBundleName>/credentials.json`
 ///
@@ -27,6 +28,55 @@ enum CredentialsStore {
         (Bundle.main.infoDictionary?["CFBundleName"] as? String) ?? "VoiceInput"
     }
 
+    // Only the non-sandboxed distribution can prepare a copy outside the container.
+    static func prepareDistributionCredentials() {
+        guard Bundle.main.bundleIdentifier == "com.voiceinput.mac",
+              let task = SecTaskCreateFromSelf(nil),
+              SecTaskCopyValueForEntitlement(task, "com.apple.security.app-sandbox" as CFString, nil) as? Bool != true
+        else { return }
+
+        let sandbox = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers/com.voiceinput.mac/Data/Library/Application Support/VoiceInput/credentials.json")
+        do {
+            try prepareCopies(original: fileURL, sandbox: sandbox)
+        } catch {
+            Log.log("[CredStore] 无法准备跨版本凭证副本，错误码 \((error as NSError).code)")
+        }
+    }
+
+    static func prepareCopies(original: URL, sandbox: URL) throws {
+        let fm = FileManager.default
+        let dir = original.deletingLastPathComponent()
+        let transfer = dir.appendingPathComponent("testflight-import.json")
+        let restoring = !fm.fileExists(atPath: original.path)
+        if !restoring && fm.fileExists(atPath: sandbox.deletingLastPathComponent().path) {
+            // Existing containers do not run the migration manifest again.
+            if fm.fileExists(atPath: transfer.path) { try fm.removeItem(at: transfer) }
+            return
+        }
+        // Build 307 moved the original. Only recover if it is missing, never merge
+        // or overwrite two independently edited configurations.
+        let source = restoring ? sandbox : original
+        guard fm.fileExists(atPath: source.path),
+              try fm.attributesOfItem(atPath: source.path)[.type] as? FileAttributeType == .typeRegular,
+              !load(from: source).isEmpty else {
+            if fm.fileExists(atPath: transfer.path) { try fm.removeItem(at: transfer) }
+            return
+        }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let temp = dir.appendingPathComponent(".copy-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: temp) }
+        let copy = temp.appendingPathComponent("credentials.json")
+        try fm.copyItem(at: source, to: copy)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: copy.path)
+        if restoring {
+            try fm.moveItem(at: copy, to: original)
+        } else if rename(copy.path, transfer.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     static func load() -> [String: String] {
         load(from: fileURL)
     }
@@ -49,6 +99,7 @@ enum CredentialsStore {
             [.posixPermissions: 0o600],
             ofItemAtPath: url.path
         )
+        prepareDistributionCredentials()
     }
 
     static func get(_ key: String) -> String? {

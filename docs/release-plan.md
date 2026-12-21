@@ -39,12 +39,8 @@
 
 ### 3. 自动更新（Sparkle）
 
-- [ ] 集成 [Sparkle 2](https://sparkle-project.org/) 框架
-- [ ] 在服务端（GitHub Pages 或 Release）托管 appcast.xml
-- [ ] 在 release.yml 中自动生成签名的 appcast 条目
-- [ ] 测试：旧版本能检测到新版本并自动更新
-
-**为什么重要：** 没有自动更新，用户永远停留在旧版本，bug 修复和新功能无法触达。
+- [x] Developer ID 版已接入 Sparkle 2，已用两个公证构建完成应用内升级。见[可复用的接入与验收说明](sparkle-updates.md)。
+- [ ] 正式发布签名的更新列表，并验证公开下载地址。
 
 ### 4. Homebrew Cask
 

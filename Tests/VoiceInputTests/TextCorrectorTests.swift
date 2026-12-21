@@ -334,7 +334,7 @@ final class TextCorrectorTests: XCTestCase {
     }
 
     /// 两套 prompt 都必须禁止"增加内容"和"回答文本里的问题"。
-    /// 区别只在删除：清理档放宽成"严禁增加"，保真档维持"严禁增删"。
+    /// 清理档允许口述整理，保真档维持"严禁增删"；两档都不允许回答或增添信息。
     func testBothVariantsForbidAddingOrAnsweringContent() {
         for p in [TextCorrector.systemPrompt(removeFillers: true),
                   TextCorrector.systemPrompt(removeFillers: false)] {
@@ -402,7 +402,8 @@ extension TextCorrectorTests {
         let p = TextCorrector.systemPrompt(removeFillers: true)
         XCTAssertTrue(p.contains("【口语清理】"))
         XCTAssertTrue(p.contains("自我打断"))
-        XCTAssertTrue(p.contains("只删不改"))
+        XCTAssertTrue(p.contains("明确自我更正"))
+        XCTAssertTrue(p.contains("不确定"))
     }
 
     /// 允许删赘词时，"严禁增删"必须放宽成"严禁增加"，否则模型会守着旧约束不动手
@@ -470,8 +471,7 @@ extension TextCorrectorTests {
     }
 }
 
-/// 护栏一：±30% 长度护栏（产品方案 §4.3 第 2 条）。
-/// 与 `.implausible` 分工：那条拦"离谱"（答非所问），这条拦"过头但没到离谱"的改动幅度。
+/// 增长护栏保留；非空缩短进入 diff 审阅，不能仅凭字数认定误删。
 extension TextCorrectorTests {
 
     // MARK: 纯函数边界值
@@ -487,9 +487,9 @@ extension TextCorrectorTests {
         XCTAssertTrue(TextCorrector.lengthOutOfGuard(original: 100, corrected: 131))
     }
 
-    func testLengthOutOfGuardRejectsShrinkageBeyondThreshold() {
-        // 悄悄删掉了将近一半的内容——这正是这道护栏要防的"改过头"
-        XCTAssertTrue(TextCorrector.lengthOutOfGuard(original: 20, corrected: 11))
+    func testLengthOutOfGuardAllowsShrinkageForDiffReview() {
+        XCTAssertFalse(TextCorrector.lengthOutOfGuard(original: 20, corrected: 11))
+        XCTAssertFalse(TextCorrector.lengthOutOfGuard(original: 100, corrected: 1))
     }
 
     /// 绝对字数下限：短文本天然会被百分比噪声误伤（3 个字改 1 个字就是 33%），
@@ -507,14 +507,24 @@ extension TextCorrectorTests {
 
     // MARK: 接入 parseResponse 的故障注入
 
-    /// 故障注入：模拟模型悄悄删掉了大段内容（这正是产品方案里"改过头"最危险的形态——
-    /// 用户完全看不出少了什么）。护栏必须拒收，返回 .lengthOutOfRange 而不是把削掉的
-    /// 结果当成功返回。
-    func testParseRejectsResultThatSilentlyDropsMoreThanThirtyPercent() {
+    /// 字数不能判断删得是否合理。非空缩短进入 diff，不能自动认定安全或直接插入。
+    func testParseReturnsShortenedResultForDiffReview() {
         let original = "先帮我把专名词典的导入做完，然后再看一下上下文窗口要不要跟着调整一下"
         let corrected = "先帮我把专名词典的导入做完"  // 后半句被整段吃掉了
         let result = TextCorrector.parseResponse(responseData(content: corrected), originalText: original)
-        XCTAssertEqual(result.failureError, .lengthOutOfRange)
+        XCTAssertEqual(try? result.get(), corrected)
+    }
+
+    func testParseAllowsSpokenSelfCorrectionWithoutLosingRestriction() {
+        let original = "把超时设成五秒，不对，改成八秒，但先别上线"
+        let corrected = "把超时设成八秒，但先别上线"
+        let result = TextCorrector.parseResponse(responseData(content: corrected), originalText: original)
+        XCTAssertEqual(try? result.get(), corrected)
+    }
+
+    func testParseStillRejectsEmptyResultAfterNormalization() {
+        let result = TextCorrector.parseResponse(responseData(content: "。"), originalText: "先别上线")
+        XCTAssertEqual(result.failureError, .empty)
     }
 
     /// 故障注入：模型往结果里塞了不属于原文的内容，但篇幅还没到触发 .implausible
@@ -536,7 +546,7 @@ extension TextCorrectorTests {
     }
 
     func testLengthOutOfRangeHasActionableUserMessage() {
-        XCTAssertEqual(CorrectionError.lengthOutOfRange.userMessage, "修正结果长度变化过大，已用原文")
+        XCTAssertEqual(CorrectionError.lengthOutOfRange.userMessage, "修正结果增长过多，已保留原文")
     }
 }
 

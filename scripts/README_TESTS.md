@@ -6,6 +6,24 @@
 
 ## 快速开始
 
+### macOS 与 Linux VM 共用入口
+
+Claude Code 和 Codex 使用同一套命令。VM 需要现有 `swift`、`codesign` GUI 工具桥和
+`hostexec` 宿主桥，当前目录必须位于共享的 `/Users` 下。`scripts/local-env.sh` 是本机适配，
+不入库；不要把宿主的 `/Applications` 或 `/tmp` 当成 VM 中的同名目录。
+
+- `ci-test.sh --build-only`：Swift 单元测试 + Release 构建，不安装、不递增版本。
+- `ci-test.sh --asr-only`：真实 ASR 协议测试，需要网络和有效凭证；Python 环境按平台
+  隔离为 `asr_test/.venv-linux` / `.venv-darwin`，不覆盖另一平台的虚拟环境。
+- ASR 凭证默认取 Distribution 的 `credentials.json`；VM 使用 `/Users/$USER` 下的宿主文件。
+  显式覆盖用 `VOICEINPUT_CREDENTIALS_FILE` 或 `VOLC_APP_ID` / `VOLC_ACCESS_TOKEN`，不要打印值。
+- E2E 和粘贴冒烟脚本自动在宿主执行 UI 部分。E2E 默认先经调用侧工具桥构建安装；
+  已安装时可用 `--skip-build`。这些测试会切换前台窗口、暂时退出 VoiceInput，结束后重新打开。
+- 下载的公开语音样本持久缓存在 `data/test-fixtures/`，后续复用，目录不入库。
+- 真麦克风测试需要用户实际说话；mock 音频 E2E 通过不等于麦克风采集已验收。
+
+日常只维护 Distribution。Personal 的路径和身份保留，但除非用户明确要求，不构建或启动。
+
 ### 运行完整测试
 ```bash
 ./scripts/comprehensive-test.sh
@@ -55,6 +73,48 @@ Personal 版使用同一套脚本，把 `--distribution` 换成 `--personal`。�
 ./scripts/build-and-install.sh --distribution-only
 ./scripts/build-and-install.sh --personal-only
 ```
+
+### 麦克风设备切换回归
+
+安装当前版本后运行 `./scripts/e2e-test-audio-route.sh`。默认输入需为外接麦克风，
+机器需有内置麦克风。测试使用已安装 Distribution app，在同一进程、同一个采集对象内
+切换外接/内置输入四次，读回实际 HAL 设备 ID，并在每次切换稳定后断言持续收到新 PCM 包。
+随后验证停止后切换设备不会自行录音，以及同进程再次开始录音正常。结束时恢复原默认输入，
+重新打开正常模式的 app。测试会暂时改变系统默认输入，请避免在通话中运行。
+此测试不调用 ASR，也不要求说话；通过表示设备绑定和音频采集恢复正常，不代表听写内容验收。
+
+支持 44.1/48 kHz 的外接麦克风还需运行 `./scripts/e2e-test-audio-route.sh --audio-rate-test`。
+此模式在同一进程录音期间改变同一设备的采样率，检查每次变化后持续产生 PCM，
+并将采集层的异步失败计入测试失败；结束时恢复原采样率与默认设备。不要在通话中运行。
+它覆盖“设备 ID 不变、硬件格式改变”的恢复路径：旧实现使用 input node 缓存的 outputFormat，
+引擎重建后仍可能没有回调；当前实现按 inputFormat 配置 tap，配置通知与 PCM 看门狗共同触发恢复。
+配置通知也会在自身启动后到达，必须检查实际格式、引擎运行状态及 PCM 活动，不能无条件重启。
+采样率测试由 `audio-route-guard.py` 在独立父进程中监督：开始前保存默认输入的 UID 与采样率，
+子进程正常退出、失败、被终止或超时后先停止并等待子进程，再通过 CoreAudio 恢复并读回确认，
+最后重新打开 app。状态目录为 `~/.cache/voiceinput-audio-route/state`；文件锁防止并行测试。
+无法确认旧 app 或测试子进程停止时，不修改音频设置、不删除快照，也不重新打开 app。
+恢复失败同样返回失败、保留快照且不重新打开 app；下次运行先确认旧 app 停止再恢复，不覆盖未完成的恢复状态。
+设备状态工具按源码与签名身份的哈希缓存：在独立临时目录编译、签名后原子发布，
+已发布文件永不改写，避免并发启动在取得监督锁前覆盖另一测试正在使用的恢复工具。
+监督进程自身被 SIGKILL 或机器断电无法即时执行清理，保留的快照用于下次运行恢复。
+
+`./scripts/test-audio-recovery.sh` 不访问麦克风、不改变桌面：编译实际 `AudioCapture.swift`，
+仅在 `AUDIO_CAPTURE_TESTING` 条件下注入虚拟设备、时钟与转换失败；生产构建不包含这些入口。
+验证持续无 PCM、持续转换失败、重建失败的三次重试上限与单次错误回调，成功 PCM 重置预算、
+恢复期间取消、失败后显式重启，以及健康状态不反复重建。另有监督进程的崩溃、信号、超时、
+拒绝退出、进程检查失败、恢复失败重试及并发测试；启动器另测缓存不可变、源码更新、并发发布及签名失败。此脚本已接入 `ci-test.sh` 的构建检查阶段。
+`./scripts/test-audio-recovery.sh --mutation-check` 还会故意放宽重试上限、错误更新 PCM 心跳，
+要求两种错误都被断言捕获；这些改动只作用于临时副本。
+若宿主 Gatekeeper 要求新生成的命令行程序签名，可设置 `VOICEINPUT_TEST_SIGNING_IDENTITY` 为
+本机现有 Developer ID 证书名称；恢复测试脚本会签名普通和负向测试程序，路由测试脚本会签名设备状态工具，不使用 ad-hoc 签名。
+负向测试将子进程退出码与宿主桥的连接错误分开记录，只有断言报错且退出码为 1 才算成功捕获。
+
+2026-11-17 在 UGREEN USB MIC-CM564 上对照验证：旧采集实现两次切到 44.1 kHz 后均为 0 包；
+修复后四次 44.1/48 kHz 切换的各 2 秒观测窗口均为 20 包，完整路由测试通过。
+异常恢复复验在切到 44.1 kHz 后 SIGKILL 测试子进程，父进程恢复并读回确认原设备与 48 kHz；
+在已安装的 1.1.2 build 300 上用当前监督与启动脚本复验通过（358 包），
+并再次通过 SIGKILL 后恢复设备与 48 kHz 的检查；本次安装重试被其他项目的宿主构建锁阻止。
+故障分支测试直接编译同一工作区源码：20 条断言、15 项进程保护与启动器测试及两种负向检查均通过。
 
 ### 持续测试模式
 ```bash

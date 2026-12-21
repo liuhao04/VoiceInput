@@ -65,6 +65,8 @@ final class VoiceInputPanel: NSObject, NSTextViewDelegate {
     /// 覆盖 hint 栏文案的临时状态（AI 修正中 / 已降档提示）。
     /// 非 nil 时 updateHintText 不再写回默认文案。
     private var hintOverride: String?
+    private var errorLabel: NSTextField?
+    var isShowingEmptyError: Bool { errorLabel != nil }
     /// ASR 文本在 textView 中的插入起点
     private var asrInsertionPoint: Int = 0
     /// ASR 当前已插入的文本长度（用于替换更新）
@@ -391,6 +393,7 @@ final class VoiceInputPanel: NSObject, NSTextViewDelegate {
     }
 
     func enterEditMode() {
+        hintOverride = nil
         hideWaitingDots()
         stage = .awaitingAction
         isEditing = true
@@ -413,6 +416,7 @@ final class VoiceInputPanel: NSObject, NSTextViewDelegate {
 
     /// 准备从编辑模式恢复录音：记录当前光标位置，退出编辑模式但保留面板
     func prepareForContinueRecording() {
+        stage = .recording
         asrInsertionPoint = textView.selectedRange().location
         asrTextLength = 0
         exitEditMode()
@@ -561,6 +565,30 @@ final class VoiceInputPanel: NSObject, NSTextViewDelegate {
 
     // MARK: - AI 修正状态
 
+    func showRecordingError(_ message: String) {
+        enterAwaitingAction()
+        clearRecordingError()
+        guard textView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            flashHint(message, seconds: 8)
+            return
+        }
+        // Keep diagnostics outside the editable transcript and all insertion/history paths.
+        let label = NSTextField(wrappingLabelWithString: message)
+        label.frame = scrollView.frame.insetBy(dx: 4, dy: 6)
+        label.autoresizingMask = [.width, .height]
+        scrollView.isHidden = true
+        panel.contentView?.addSubview(label)
+        errorLabel = label
+        hintOverride = "ESC 关闭    快捷键重试"
+        updateHintText()
+    }
+
+    private func clearRecordingError() {
+        errorLabel?.removeFromSuperview()
+        errorLabel = nil
+        scrollView.isHidden = false
+    }
+
     /// 在 hint 栏临时显示一条消息，几秒后自动恢复。用于"修正失败""无需改动"这类
     /// 不该打断流程、但用户必须知道的提示。
     func flashHint(_ message: String, seconds: TimeInterval = 3.0) {
@@ -633,6 +661,7 @@ final class VoiceInputPanel: NSObject, NSTextViewDelegate {
     }
 
     func hide() {
+        clearRecordingError()
         hideWaitingDots()
         hintOverride = nil
         stage = .recording

@@ -38,9 +38,17 @@ cd "$PROJECT_DIR"
 echo "[E2E-Mic] 1. 准备目标 app..."
 voiceinput_print_target
 if [[ "$BUILD" -eq 1 ]]; then
-  "$SCRIPT_DIR/build-and-install.sh" "$VOICEINPUT_BUILD_FLAG"
+  "$SCRIPT_DIR/build-and-install.sh" --skip-testflight "$VOICEINPUT_BUILD_FLAG"
 fi
+voiceinput_reexec_on_host "$SCRIPT_DIR/e2e-test-mic.sh" "$RECORD_SEC" "--$TARGET" --skip-build
 voiceinput_require_installed
+
+cleanup() {
+  if [[ -n "${E2E_PID:-}" ]]; then kill "$E2E_PID" 2>/dev/null || true; fi
+  rm -f /tmp/voiceinput_e2e_requested /tmp/voiceinput_e2e_mic
+  open "$VOICEINPUT_APP_PATH"
+}
+trap cleanup EXIT
 
 echo "[E2E-Mic] 2. 打开 TextEdit 并新建文档..."
 osascript -e 'tell application "TextEdit" to activate' 2>/dev/null || true
@@ -65,7 +73,9 @@ for _ in $(seq 1 60); do
   if [[ -f "$RESULT_JSON" ]]; then break; fi
   if ! kill -0 "$E2E_PID" 2>/dev/null; then break; fi
 done
+kill "$E2E_PID" 2>/dev/null || true
 wait "$E2E_PID" 2>/dev/null || true
+E2E_PID=""
 
 echo "[E2E-Mic] 4. 检查结果..."
 if [[ ! -f "$RESULT_JSON" ]]; then

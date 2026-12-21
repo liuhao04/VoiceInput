@@ -23,18 +23,18 @@
 
 ## 安装
 
+[下载最新公证 DMG](https://github.com/liuhao04/VoiceInput/releases/latest)。退出旧版，把 VoiceInput 拖进「应用程序」并在原位置替换。首次启动请检查麦克风和辅助功能权限。TestFlight 用户也需手动安装一次 DMG。
+
+正式版使用 Sparkle 自动检查更新，确认后安装。也可在菜单栏选择「检查更新…」。[发布与签名说明](docs/sparkle-updates.md)
+
+### 从源码构建
+
 ```bash
 git clone https://github.com/liuhao04/VoiceInput.git
 cd VoiceInput
 ./scripts/build-and-install.sh
 ```
 
-脚本会构建 release 版本，并维护两个相互隔离的本地版本：
-
-- **Personal 版**：`com.voiceinput.mac.personal`，安装到 `~/Applications/VoiceInput Personal.app`
-- **Distribution 版**：`com.voiceinput.mac`，当 `/Applications/VoiceInput.app` 已存在时原地更新
-
-只更新其中一个版本可使用 `./scripts/build-and-install.sh --personal-only` 或 `./scripts/build-and-install.sh --distribution-only`。Distribution 首次安装应通过 `./scripts/build-dmg.sh` 生成 DMG 后拖入 Applications。
 ## 配置
 
 ### API 凭证

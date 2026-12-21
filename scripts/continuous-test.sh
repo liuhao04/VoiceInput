@@ -36,7 +36,7 @@ run_full_test_cycle() {
 
     # 1. 构建并安装
     echo -e "${YELLOW}步骤 1/5: 构建并安装${NC}"
-    if "$SCRIPT_DIR/build-and-install.sh" 2>&1 | tee /tmp/voiceinput_build.log; then
+    if "$SCRIPT_DIR/build-and-install.sh" --skip-testflight 2>&1 | tee /tmp/voiceinput_build.log; then
         VERSION_LINE=$(head -1 /tmp/voiceinput_build.log)
         echo -e "${GREEN}✓ 构建成功: $VERSION_LINE${NC}"
 

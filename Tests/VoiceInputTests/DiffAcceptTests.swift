@@ -7,6 +7,30 @@ import XCTest
 final class DiffAcceptTests: XCTestCase {
 
     @MainActor
+    func testLargeReductionIsReviewedAndCanBeReverted() throws {
+        _ = NSApplication.shared
+        let original = "把超时设成五秒，不对，改成八秒，但先别上线"
+        let corrected = "把超时设成八秒，但先别上线"
+        let data = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": corrected]]]])
+        let parsed = try TextCorrector.parseResponse(data, originalText: original).get()
+        let panel = VoiceInputPanel()
+        panel.showDiff(original: original, corrected: parsed)
+
+        XCTAssertEqual(panel.stage, .showingDiff)
+        XCTAssertFalse(panel.isTextEditableForTesting())
+        XCTAssertEqual(panel.textToInsert(), corrected)
+        let ops = TextDiff.diff(original, parsed)
+        let oldSide = ops.compactMap { op -> String? in
+            switch op { case .equal(let s), .delete(let s): return s; case .insert: return nil }
+        }.joined()
+        XCTAssertEqual(oldSide, original, "被删的文字必须完整出现在 diff 原文侧")
+
+        panel.revertCorrection()
+        XCTAssertEqual(panel.stage, .awaitingAction)
+        XCTAssertEqual(panel.textToInsert(), original)
+    }
+
+    @MainActor
     func testAcceptShowsCorrectedTextAndReturnsToAwaitingAction() {
         _ = NSApplication.shared
         let panel = VoiceInputPanel()

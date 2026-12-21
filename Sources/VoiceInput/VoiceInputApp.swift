@@ -1,11 +1,20 @@
 import AppKit
 import AVFoundation
 import Foundation
-import UserNotifications
+#if canImport(Sparkle)
+import Sparkle
+#endif
 
 @main
 struct VoiceInputApp {
     static func main() {
+        CredentialsStore.prepareDistributionCredentials()
+        if CommandLine.arguments.contains("--audio-route-test") {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            AudioRouteTest.run()
+            RunLoop.main.run()
+            return
+        }
         let e2eRequested = CommandLine.arguments.contains("--e2e-test")
             || FileManager.default.fileExists(atPath: "/tmp/voiceinput_e2e_requested")
         if e2eRequested {
@@ -38,9 +47,11 @@ struct VoiceInputApp {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unchecked Sendable {
+    #if canImport(Sparkle)
+    private var updateController: SPUStandardUpdaterController?
+    #endif
     private var statusItem: NSStatusItem?
-    private var audioCapture: AudioCapture?
-    private var asr: VolcanoASR?
+    private var recordingSession: RecordingSession?
     // 以下属性为 internal 以供 AppDelegate+Tests.swift extension 访问
     var isRecording = false
     var accumulatedText: String = ""
@@ -167,7 +178,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         // 改为在用户首次按快捷键录音时走 handleMicPermission，届时 NSApp.activate
         // 可以把自己提为前台，让 TCC 对话框正常显示。
         Log.log("麦克风授权状态: \(AVCaptureDevice.authorizationStatus(for: .audio).rawValue) (0=未确定, 1=受限, 2=拒绝, 3=已授权)")
-        requestNotificationPermission()
         startFrontmostCaptureTimer()
         Log.log("applicationDidFinishLaunching 结束")
 
@@ -875,6 +885,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         let logItem = NSMenuItem(title: "打开日志文件", action: #selector(openLogFile), keyEquivalent: "")
         logItem.target = self
         menu.addItem(logItem)
+        #if canImport(Sparkle)
+        if Bundle.main.bundleIdentifier == "com.voiceinput.mac" {
+            let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+            updateController = controller
+            let updateItem = NSMenuItem(title: "检查更新…", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+            updateItem.target = controller
+            menu.addItem(updateItem)
+        }
+        #endif
         let restartItem = NSMenuItem(title: "重启", action: #selector(restartApp), keyEquivalent: "r")
         restartItem.target = self
         menu.addItem(restartItem)
@@ -893,7 +912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
     }
 
     @objc private func openReplaceRules() {
-        SettingsWindow.shared.show(tab: 2)
+        SettingsWindow.shared.show(page: .dictionary)
     }
 
     @objc private func openHistory() {
@@ -970,16 +989,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         }
     }
 
-    private func requestNotificationPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
-            if let error = error {
-                Log.log("[Notification] 通知权限请求失败: \(error.localizedDescription)")
-            } else {
-                Log.log("[Notification] 通知权限: \(granted ? "已授权" : "被拒绝")")
-            }
-        }
-    }
-
     private func checkAccessibilityPermission() {
         if !AXIsProcessTrusted() {
             Log.log("⚠️ 辅助功能权限未授予（授权后会自动重建 event tap，无需重启）")
@@ -1039,6 +1048,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         // 防抖：300ms 内不允许再次触发（防止 Karabiner 等工具的快速连续事件）
         if elapsed < 0.3 { return }
         lastToggleTime = now
+
+        if inputPanel?.isShowingEmptyError == true {
+            cancelRecording()
+            startRecording()
+            return
+        }
 
         // 编辑模式下按触发键：确认插入（和回车一样）
         if inputPanel?.isEditing == true {
@@ -1115,41 +1130,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         let point = cursorOrMouseScreenPoint()
         inputPanel?.show(near: point)
         startPanelBindingObserver()
-        asr = VolcanoASR()
-        asr?.start(
-            onText: { text, isFinal in
-                DispatchQueue.main.async {
-                    (NSApp.delegate as? AppDelegate)?.appendRecognizedText(text, isFinal: isFinal)
-                }
-            },
-            onError: { [weak self] err in
-                let msg = err.localizedDescription
-                DispatchQueue.main.async {
-                    self?.stopRecordingAndShowError(msg)
-                }
-            },
-            onReady: {}
-        )
-        startAudioCapture()
+        startRecordingSession()
     }
 
-    private func startAudioCapture() {
-        guard isRecording, audioCapture == nil else { return }
+    private func closeRecordingSession() {
+        finalResultTimer?.cancel()
+        finalResultTimer = nil
+        recordingSession?.close()
+        recordingSession = nil
+    }
 
-        // AVAudioEngine 推荐在主线程操作；且后台启动会与快速 stop 产生竞态：
-        // 启动期间用户若按下 F5 停止，stopRecording 看到 audioCapture==nil 无法 stop，
-        // 启动完成后赋值出一个孤儿 capture（麦克风一直开着，且下次 start 因 !=nil 被跳过）。
-        let capture = AudioCapture()
-        do {
-            try capture.start { [weak self] pcm in
-                self?.asr?.sendPCM(pcm)
-            }
-            audioCapture = capture
-        } catch {
-            Log.log("❌ 麦克风启动失败: \(error)")
-            showError("麦克风启动失败: \(error.localizedDescription)")
-            stopRecording()
+    private func startRecordingSession() {
+        closeRecordingSession()
+        if let issue = ASRSettingsValues.current.recordingIssue {
+            stopRecordingAndShowError(issue)
+            return
         }
+        let session = RecordingSession()
+        recordingSession = session
+        session.start(onText: { [weak self] text, final in
+            self?.appendRecognizedText(text, isFinal: final)
+        }, onError: { [weak self] message in
+            self?.stopRecordingAndShowError(message)
+        })
     }
 
     /// panel.hide() 之前调用：编辑模式或"继续识别"路径下 VoiceInput 会残留前台状态，
@@ -1173,8 +1176,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
             lastRecognitionResult = currentText
         }
 
-        finalResultTimer?.cancel()
-        finalResultTimer = nil
         // 修正在途时被取消：丢弃修正，文本仍按 ESC 语义不插入
         isCorrecting = false
         abortCorrection = nil
@@ -1183,10 +1184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         updateStatusIcon()
         stopPanelBindingObserver()
 
-        audioCapture?.stop()
-        audioCapture = nil
-        asr?.close()
-        asr = nil
+        closeRecordingSession()
         accumulatedText = ""
 
         orderOutAuxWindowsIfFrontmost()
@@ -1208,63 +1206,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
             inputPanel?.panel.orderFrontRegardless()
         }
 
-        // 停止音频捕获
-        audioCapture?.stop()
-        audioCapture = nil
-
         // 是否有可注入文本以面板内容为准（涵盖"继续识别"前已编辑的文本）
         let panelHasText = !(inputPanel?.getCurrentText().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let asrHasText = !accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        // 如果本次新 ASR 没有识别到文字 且 面板里也没有遗留内容，直接关闭
-        if !asrHasText && !panelHasText {
-            Log.log("stopRecording: 无识别文字，直接关闭")
-            correctAfterRecognition = false
-            asr?.close()
-            asr = nil
-            orderOutAuxWindowsIfFrontmost()
-            inputPanel?.hide()
-            inputPanel = nil
-            return
-        }
-
-        // 本次 ASR 没有新内容（继续识别后立即停止），无需等二遍识别，直接用面板已有文本注入
-        if !asrHasText {
-            Log.log("stopRecording: 本次 ASR 无新内容，直接用面板文本插入")
-            asr?.close()
-            asr = nil
-            closePanelAndInsertText()
-            return
+        // 没有实时结果不代表没有音频：握手/首包可能仍在途中。
+        // 结束包与已采集的音频一起排队，给首个结果保留有限等待时间。
+        // 短录音也要容纳三轮握手（2 + 5 + 2 秒）和重试间隔。
+        let waitBudget: TimeInterval = asrHasText ? 1.2 : 12
+        if !asrHasText && panelHasText {
+            Log.log("stopRecording: 等待本次识别，保留面板已有文本")
         }
 
         // 发送负包，但保持连接等待二遍识别结果
-        asr?.sendLastPacket()
+        guard recordingSession?.finishInput() == true else {
+            // Stopped before the first buffer. There is no audio for ASR to finalize.
+            finishAndInsertText()
+            return
+        }
 
         // 显示动态等待点，提示用户正在等待二遍识别
         inputPanel?.showWaitingDots()
 
-        // 设置超时：最多等 1.2 秒（实测 p90=607ms, max=938ms），超时后使用当前结果自动插入
+        // 已有结果只等二遍；尚无结果时允许握手重试完成。
         let timeout = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            Log.log("stopRecording: 等待二遍识别超时，使用当前结果插入")
-            self.finishAndInsertText()
+            Log.log("stopRecording: 等待识别超时，保留当前结果")
+            let hasText = !(self.inputPanel?.getCurrentText().isEmpty ?? true) || !self.accumulatedText.isEmpty
+            if hasText {
+                self.finishAndInsertText()
+            } else {
+                self.stopRecordingAndShowError("等待识别结果超时，请检查麦克风输入和网络连接后重试")
+            }
         }
         finalResultTimer = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + waitBudget, execute: timeout)
 
-        Log.log("stopRecording: 已发负包，等待二遍识别结果（最多1.2秒）")
+        Log.log("stopRecording: 已发负包，等待识别结果（最多\(waitBudget)秒）")
     }
 
     /// 二遍识别结果到达或超时后，插入文本
     private func finishAndInsertText() {
-        finalResultTimer?.cancel()
-        finalResultTimer = nil
 
         // 停止等待动画
         inputPanel?.hideWaitingDots()
 
-        asr?.close()
-        asr = nil
+        closeRecordingSession()
 
         closePanelAndInsertText()
     }
@@ -1412,6 +1399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
     /// 面板上按 ⏎ / 触发键：把面板当前内容（diff 视图下是修正版）插入目标应用。
     func insertFromPanel() {
         guard let panel = inputPanel else { return }
+        closeRecordingSession()
         let text = panel.textToInsert().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             orderOutAuxWindowsIfFrontmost()
@@ -1564,35 +1552,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         return nil
     }
 
-    /// 出错时先停止录音释放麦克风，再弹窗（避免弹窗期间一直占麦）
+    /// Keep errors visible even when system notifications are unavailable.
     private func stopRecordingAndShowError(_ message: String) {
-        // 非录音状态下的错误（如关闭连接时的 socket 错误）不弹窗
-        guard isRecording else {
-            return
+        guard isRecording || finalResultTimer != nil else { return }
+        Log.log("[Recording] \(message)")
+        isRecording = false
+        correctAfterRecognition = false
+        updateStatusIcon()
+        stopPanelBindingObserver()
+        closeRecordingSession()
+        guard let panel = inputPanel else { return }
+        if !panel.getCurrentText().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            closePanelAndInsertText()
         }
-        stopRecording()
-        showError(message)
-    }
-
-    private func showError(_ message: String) {
-        let content = UNMutableNotificationContent()
-        content.title = "语音输入"
-        content.body = message
-        content.sound = .default
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request) { error in
-            if let error = error {
-                // 通知发送失败（权限被拒等），fallback 到模态弹窗
-                Log.log("[Error] 通知发送失败: \(error.localizedDescription)，使用弹窗显示")
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "语音输入"
-                    alert.informativeText = message
-                    alert.alertStyle = .warning
-                    alert.runModal()
-                }
-            }
-        }
+        panel.showRecordingError(message)
+        if !panel.panel.isVisible { panel.panel.orderFrontRegardless() }
     }
 
     /// 点击面板时：停止录音和识别，进入编辑模式
@@ -1606,13 +1580,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         isRecording = false
         updateStatusIcon()
 
-        // 停止音频捕获
-        audioCapture?.stop()
-        audioCapture = nil
-
         // 停止 ASR 连接
-        asr?.stop()
-        asr = nil
+        closeRecordingSession()
 
         // 进入编辑模式
         inputPanel?.enterEditMode()
@@ -1718,22 +1687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         updateStatusIcon()
         startPanelBindingObserver()
 
-        asr = VolcanoASR()
-        asr?.start(
-            onText: { text, isFinal in
-                DispatchQueue.main.async {
-                    (NSApp.delegate as? AppDelegate)?.appendRecognizedText(text, isFinal: isFinal)
-                }
-            },
-            onError: { [weak self] err in
-                let msg = err.localizedDescription
-                DispatchQueue.main.async {
-                    self?.stopRecordingAndShowError(msg)
-                }
-            },
-            onReady: {}
-        )
-        startAudioCapture()
+        startRecordingSession()
     }
 
     // MARK: - 测试功能（见 AppDelegate+Tests.swift）

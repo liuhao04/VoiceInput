@@ -6,6 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/app-target.sh"
+ORIGINAL_ARGS=("$@")
 
 TARGET="distribution"
 while [[ $# -gt 0 ]]; do
@@ -20,6 +21,7 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+voiceinput_reexec_on_host "$SCRIPT_DIR/test-menu-recording.sh" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
 voiceinput_configure_target "$TARGET"
 
 TEST_DIR="/tmp/voiceinput_menu_test"

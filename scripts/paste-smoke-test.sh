@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/app-target.sh"
+ORIGINAL_ARGS=("$@")
 
 RESULT="/tmp/voiceinput_paste_smoke_result.json"
 INCLUDE_ITERM2=0
@@ -70,8 +71,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+voiceinput_reexec_on_host "$SCRIPT_DIR/paste-smoke-test.sh" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
 voiceinput_configure_target "$TARGET"
 voiceinput_require_installed
+
+cleanup() {
+  if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi
+  if [[ "$RELAUNCH" -eq 1 ]]; then open "$VOICEINPUT_APP_PATH"; fi
+}
+trap cleanup EXIT
 
 rm -f "$RESULT"
 
@@ -99,7 +107,9 @@ for _ in {1..60}; do
   sleep 0.5
 done
 
+kill "$pid" 2>/dev/null || true
 wait "$pid" || true
+pid=""
 
 if [[ ! -f "$RESULT" ]]; then
   echo "Paste smoke test did not produce $RESULT" >&2
@@ -122,7 +132,3 @@ print(f"duration: {report.get('durationSeconds'):.2f}s")
 
 sys.exit(0 if report.get("success") else 1)
 PY
-
-if [[ "$RELAUNCH" -eq 1 ]]; then
-  open "$VOICEINPUT_APP_PATH"
-fi

@@ -33,18 +33,18 @@ Press a hotkey to start/stop recording. Recognized text is automatically pasted 
 
 ## Install
 
+[Download the latest notarized DMG](https://github.com/liuhao04/VoiceInput/releases/latest). Quit VoiceInput and drag the app into Applications, replacing the existing copy in place. Check Microphone and Accessibility permissions on first launch. TestFlight users need to install the DMG once.
+
+Sparkle checks for updates automatically and asks before installing. You can also choose **Check for Updates** in the menu bar. [Release and signing guide](docs/sparkle-updates.md)
+
+### Build from source
+
 ```bash
 git clone https://github.com/liuhao04/VoiceInput.git
 cd VoiceInput
 ./scripts/build-and-install.sh
 ```
 
-The script builds release binaries for both isolated local variants:
-
-- **Personal**: `com.voiceinput.mac.personal`, installed at `~/Applications/VoiceInput Personal.app`
-- **Distribution**: `com.voiceinput.mac`, updated in place at `/Applications/VoiceInput.app` when that app already exists
-
-Use `./scripts/build-and-install.sh --personal-only` or `./scripts/build-and-install.sh --distribution-only` to update only one variant. First-time Distribution installs should be done from a DMG built with `./scripts/build-dmg.sh`.
 ## Configuration
 
 ### API Credentials

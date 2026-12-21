@@ -23,6 +23,9 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     private var countLabel: NSTextField!
     private var allMonthEntries: [HistoryEntry] = []
     private var entries: [HistoryEntry] = []
+    private let loadQueue = DispatchQueue(label: "com.voiceinput.history-read", qos: .userInitiated)
+    private var loadGeneration = UUID()
+    private var monthCache: [String: [HistoryEntry]] = [:]
     private var months: [(year: Int, month: Int)] = []
     /// datePopup 选项对应的筛选值：nil=整月，Int=具体日
     private var dateFilterOptions: [(year: Int, month: Int, day: Int?)] = []
@@ -170,70 +173,69 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     // MARK: - Data
 
     private func reloadDateOptions() {
-        months = RecognitionHistory.availableMonths()
-        datePopup.removeAllItems()
-        dateFilterOptions = []
-
-        if months.isEmpty {
-            let cal = Calendar.current
-            let now = Date()
-            let year = cal.component(.year, from: now)
-            let month = cal.component(.month, from: now)
-            datePopup.addItem(withTitle: String(format: "%04d年%02d月", year, month))
-            dateFilterOptions.append((year: year, month: month, day: nil))
-            allMonthEntries = []
-            entries = []
-            tableView.reloadData()
-            updateCount()
-            return
-        }
-
-        // 为每个月份添加"整月"选项和"具体日"选项
-        for m in months {
-            let monthEntries = RecognitionHistory.load(year: m.year, month: m.month)
-            let cal = Calendar.current
-            var daySet = Set<Int>()
-            for entry in monthEntries {
-                daySet.insert(cal.component(.day, from: entry.time))
-            }
-            let sortedDays = daySet.sorted(by: >)  // 倒序，最近的日期在前
-
-            // 整月选项
-            let monthTitle = String(format: "%04d年%02d月", m.year, m.month)
-            datePopup.addItem(withTitle: monthTitle)
-            dateFilterOptions.append((year: m.year, month: m.month, day: nil))
-
-            // 每天选项（缩进显示）
-            for day in sortedDays {
-                let dayTitle = String(format: "    %02d月%02d日", m.month, day)
-                datePopup.addItem(withTitle: dayTitle)
-                dateFilterOptions.append((year: m.year, month: m.month, day: day))
+        let generation = UUID()
+        loadGeneration = generation
+        monthCache.removeAll()
+        datePopup.isEnabled = false
+        countLabel.stringValue = "正在加载历史记录…"
+        loadQueue.async { [weak self] in
+            let months = RecognitionHistory.availableMonths()
+            DispatchQueue.main.async {
+                guard let self = self, self.window != nil, self.loadGeneration == generation else { return }
+                self.months = months
+                self.datePopup.removeAllItems()
+                self.dateFilterOptions = months.map { ($0.year, $0.month, nil) }
+                for month in months {
+                    self.datePopup.addItem(withTitle: String(format: "%04d年%02d月", month.year, month.month))
+                }
+                self.datePopup.isEnabled = true
+                self.loadSelectedDate()
             }
         }
-
-        loadSelectedDate()
     }
 
     private func loadSelectedDate() {
         let idx = datePopup.indexOfSelectedItem
         guard idx >= 0, idx < dateFilterOptions.count else {
-            allMonthEntries = []
             entries = []
             tableView.reloadData()
             updateCount()
             return
         }
-
         let opt = dateFilterOptions[idx]
-        allMonthEntries = RecognitionHistory.load(year: opt.year, month: opt.month).reversed()
-
-        if let day = opt.day {
-            let cal = Calendar.current
-            entries = allMonthEntries.filter { cal.component(.day, from: $0.time) == day }
-        } else {
-            entries = allMonthEntries
+        let key = "\(opt.year)-\(opt.month)"
+        if let cached = monthCache[key] {
+            loadGeneration = UUID()
+            display(cached, day: opt.day)
+            return
         }
+        let generation = UUID()
+        loadGeneration = generation
+        entries = []
+        tableView.reloadData()
+        countLabel.stringValue = "正在加载历史记录…"
+        loadQueue.async { [weak self] in
+            let loaded = Array(RecognitionHistory.load(year: opt.year, month: opt.month).reversed())
+            DispatchQueue.main.async {
+                guard let self = self, self.window != nil, self.loadGeneration == generation else { return }
+                self.monthCache[key] = loaded
+                // 只读取选中的月份，再补入该月的日期选项。
+                let days = Set(loaded.map { Calendar.current.component(.day, from: $0.time) }).sorted(by: >)
+                for (offset, day) in days.enumerated() {
+                    let index = idx + offset + 1
+                    self.datePopup.insertItem(withTitle: String(format: "    %02d月%02d日", opt.month, day), at: index)
+                    self.dateFilterOptions.insert((opt.year, opt.month, day), at: index)
+                }
+                self.display(loaded, day: opt.day)
+            }
+        }
+    }
 
+    private func display(_ loaded: [HistoryEntry], day: Int?) {
+        allMonthEntries = loaded
+        entries = day.map { day in
+            loaded.filter { Calendar.current.component(.day, from: $0.time) == day }
+        } ?? loaded
         tableView.reloadData()
         updateCount()
     }
@@ -251,10 +253,6 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     /// 重载月份列表 + 跳到最新月份整月（供 show 复用窗口时 / 刷新按钮使用）
     private func refreshToLatest() {
         reloadDateOptions()
-        if datePopup.numberOfItems > 0 {
-            datePopup.selectItem(at: 0)
-            loadSelectedDate()
-        }
     }
 
     @objc private func refreshClicked() {
@@ -394,6 +392,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
 
     func windowWillClose(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self, name: NSTableView.columnDidResizeNotification, object: tableView)
+        loadGeneration = UUID()
         window = nil
     }
 }

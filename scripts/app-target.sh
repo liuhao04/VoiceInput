@@ -1,5 +1,46 @@
 #!/usr/bin/env bash
 
+# Optional developer-host integration. Public checkouts have no local scheduler.
+voiceinput_desktop_phase() {
+  local tools="$1/.local/bin" title="$2"
+  shift 2
+  if [[ -x "$tools/desktop-queue" ]]; then
+    if [[ -z "${MAC_DESKTOP_REQUEST:-}" ]]; then
+      exec python3 -B "$tools/resource_policy.py" desktop-dev "$title" /bin/bash "$@"
+    fi
+    "$tools/desktop-queue" check dev "$MAC_DESKTOP_REQUEST" || exit $?
+  fi
+}
+
+# UI tests must share /Applications, /tmp and the process table with the app.
+# Build in the caller first, so VM Swift/codesign retain their GUI broker shims.
+voiceinput_reexec_on_host() {
+  if [[ "$(uname -s)" == Linux ]]; then
+    if ! command -v hostexec >/dev/null 2>&1; then
+      echo "macOS UI tests require the hostexec bridge." >&2
+      exit 1
+    fi
+    exec hostexec /usr/bin/env "CODEX_THREAD_ID=${CODEX_THREAD_ID:-${CLAUDE_SESSION_ID:-}}" \
+      "MAC_DESKTOP_REQUEST=${MAC_DESKTOP_REQUEST:-}" /bin/bash "$@"
+  fi
+  voiceinput_desktop_phase "$HOME" "VoiceInput · $(basename "$1")" "$@"
+}
+
+# Composite suites keep compilation, network checks and report generation outside the desktop queue.
+voiceinput_desktop_command() {
+  local home="$HOME"
+  local -a bridge=()
+  if [[ "$(uname -s)" == Linux ]]; then
+    home="${MAC_HOME:-/Users/$USER}"
+    bridge=(hostexec)
+  fi
+  if [[ -x "$home/.local/bin/desktop-queue" ]]; then
+    python3 -B "$home/.local/bin/resource_policy.py" desktop-dev "VoiceInput · $(basename "$1")" ${bridge[@]+"${bridge[@]}"} "$@"
+  else
+    ${bridge[@]+"${bridge[@]}"} "$@"
+  fi
+}
+
 voiceinput_target_usage() {
   cat <<'USAGE'
 Target options:

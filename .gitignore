@@ -124,3 +124,7 @@ docs/multi-model-eval-plan.md
 CLAUDE.md
 AGENTS.md
 scripts/local-env.sh
+
+# Platform-specific Python environments and persistent public audio fixtures
+asr_test/.venv*/
+data/test-fixtures/

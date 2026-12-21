@@ -6,13 +6,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/app-target.sh"
 
+BUILD=1
 TARGET="distribution"
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --skip-build) BUILD=0; shift ;;
         --distribution) TARGET="distribution"; shift ;;
         --personal) TARGET="personal"; shift ;;
         -h|--help)
-            echo "Usage: ./scripts/test-recording-interactive.sh [--distribution|--personal]"
+            echo "Usage: ./scripts/test-recording-interactive.sh [--distribution|--personal] [--skip-build]"
             voiceinput_target_usage
             exit 0
             ;;
@@ -36,7 +38,10 @@ echo -e "${BLUE}========================================${NC}"
 # 1. 构建并安装
 echo -e "\n${YELLOW}[1/7] 构建并安装应用...${NC}"
 cd "$PROJECT_DIR"
-"$SCRIPT_DIR/build-and-install.sh" "$VOICEINPUT_BUILD_FLAG"
+if [[ "$BUILD" == 1 ]]; then
+    "$SCRIPT_DIR/build-and-install.sh" --skip-testflight "$VOICEINPUT_BUILD_FLAG"
+fi
+voiceinput_reexec_on_host "$SCRIPT_DIR/test-recording-interactive.sh" "--$TARGET" --skip-build
 
 # 2. 清空日志
 echo -e "\n${YELLOW}[2/7] 清空日志文件...${NC}"

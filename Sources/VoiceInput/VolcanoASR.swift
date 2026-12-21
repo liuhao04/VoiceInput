@@ -1,4 +1,6 @@
 import Foundation
+import Network
+import CFNetwork
 
 // 仅在此文件使用 Log，避免 VolcanoASR 依赖具体 Logger 实现
 private func _asrLog(_ msg: String) { Log.log("[ASR] \(msg)") }
@@ -18,6 +20,25 @@ final class VolcanoASR: NSObject, @unchecked Sendable {
     private var hasReceivedFirstResponse = false
     private var hasDeliveredTerminalError = false
     private var preReadyRetryCount = 0
+    private var handshakeTimer: DispatchWorkItem?
+    private let handshakeTimeout: TimeInterval
+    private var sawHandshakeTimeout = false
+    private var handshakeStage = "等待 WebSocket 打开"
+    private var handshakeStarted = DispatchTime.now()
+
+    private var useDirectConnection: Bool { preReadyRetryCount == 2 && sawHandshakeTimeout }
+
+    private func logHandshake(_ event: String) {
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - handshakeStarted.uptimeNanoseconds) / 1e9
+        let route = useDirectConnection ? "直连" : "系统代理设置"
+        _asrLog("尝试=\(preReadyRetryCount + 1)/3 路径=\(route) 耗时=\(String(format: "%.2f", elapsed))s \(event)")
+    }
+
+    init(handshakeTimeout: TimeInterval = 2) {
+        self.handshakeTimeout = handshakeTimeout
+        super.init()
+    }
+
     private var pcmQueue: [(data: Data, isLast: Bool)] = []
 
     /// 长时间空闲后的第一次握手偶尔会在收到首包前被网络层/服务端关闭。
@@ -58,10 +79,10 @@ final class VolcanoASR: NSObject, @unchecked Sendable {
     /// 完全关闭连接
     func close() {
         _asrLog("close: 关闭 WebSocket 连接")
-        isRunning = false
         onError = nil  // 防止关闭时的 socket 错误触发 UI 报错
         queue.async { [weak self] in
             guard let self = self else { return }
+            self.isRunning = false
             self.tearDownTransport()
             self.isConnectionReady = false
             self.hasReceivedFirstResponse = false
@@ -109,10 +130,40 @@ final class VolcanoASR: NSObject, @unchecked Sendable {
         req.setValue(Config.volcResourceId, forHTTPHeaderField: "X-Api-Resource-Id")
         req.setValue(UUID().uuidString, forHTTPHeaderField: "X-Api-Connect-Id")
         
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        let configuration = URLSessionConfiguration.default
+        if useDirectConnection {
+            configuration.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0]
+            // 新系统的 WebSocket 不再可靠地采用旧字典禁用代理。
+            // 用原生代理配置只排除本次识别域名，不改系统代理或其他请求。
+            if #available(macOS 14.0, *),
+               let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
+               let host = settings[kCFNetworkProxiesHTTPSProxy as String] as? String,
+               let portNumber = settings[kCFNetworkProxiesHTTPSPort as String] as? Int,
+               let port = NWEndpoint.Port(rawValue: UInt16(exactly: portNumber) ?? 0),
+               let destination = url.host {
+                var proxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: NWEndpoint.Host(host), port: port))
+                proxy.excludedDomains = [destination]
+                configuration.proxyConfigurations = [proxy]
+            }
+        }
+        let timeoutBudget = preReadyRetryCount == 1 ? handshakeTimeout * 2.5 : handshakeTimeout
+        handshakeStarted = .now()
+        handshakeStage = "等待 WebSocket 打开"
+        logHandshake("开始握手，首个响应时限=\(timeoutBudget)s")
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         urlSession = session
         webSocketTask = session.webSocketTask(with: req)
         webSocketTask?.resume()
+        let task = webSocketTask
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isRunning, task === self.webSocketTask,
+                  !self.isConnectionReady else { return }
+            self.logHandshake("超时阶段=\(self.handshakeStage)")
+            self.handleTransportError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut,
+                userInfo: [NSLocalizedDescriptionKey: "语音识别连接超时，请检查网络或代理"]), source: "握手超时")
+        }
+        handshakeTimer = timeout
+        queue.asyncAfter(deadline: .now() + timeoutBudget, execute: timeout)
     }
 
     private func resetRunStateForStart() {
@@ -121,10 +172,13 @@ final class VolcanoASR: NSObject, @unchecked Sendable {
         hasReceivedFirstResponse = false
         hasDeliveredTerminalError = false
         preReadyRetryCount = 0
+        sawHandshakeTimeout = false
         pcmQueue.removeAll()
     }
 
     private func tearDownTransport() {
+        handshakeTimer?.cancel()
+        handshakeTimer = nil
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
         // URLSession 强引用 delegate（即 self），不 invalidate 则每次录音泄漏一个 VolcanoASR + 连接
@@ -193,13 +247,14 @@ final class VolcanoASR: NSObject, @unchecked Sendable {
         msg.append(payload)
         task.send(.data(msg)) { [weak self] err in
             guard let self = self else { return }
-            if let e = err {
-                _asrLog("发送 full client request 失败: \(e.localizedDescription)")
-                self.queue.async {
-                    guard task === self.webSocketTask else { return }
-                    self.handleTransportError(e, source: "发送 full client request")
+            self.queue.async {
+                guard self.isCurrentTask(task) else { return }
+                if let e = err {
+                    self.handleTransportError(e, source: "发送配置首包")
+                } else if !self.isConnectionReady {
+                    self.handshakeStage = "等待服务端首包"
+                    self.logHandshake("配置首包已发送")
                 }
-                return
             }
         }
     }
@@ -269,6 +324,11 @@ final class VolcanoASR: NSObject, @unchecked Sendable {
     private func handleTransportError(_ error: Error, source: String) {
         guard isRunning else { return }
 
+        let nsError = error as NSError
+        if !isConnectionReady && nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut {
+            if source != "握手超时" { logHandshake("超时阶段=\(handshakeStage) 来源=\(source)") }
+            sawHandshakeTimeout = true
+        }
         if shouldRetryBeforeReady(error) {
             preReadyRetryCount += 1
             let delay = preReadyRetryBaseDelay * Double(preReadyRetryCount)
@@ -285,6 +345,7 @@ final class VolcanoASR: NSObject, @unchecked Sendable {
 
         guard !hasDeliveredTerminalError else { return }
         hasDeliveredTerminalError = true
+        tearDownTransport()
         onError?(error)
     }
 
@@ -332,6 +393,9 @@ final class VolcanoASR: NSObject, @unchecked Sendable {
         if messageType != 0x09 { return }
         if !hasReceivedFirstResponse {
             hasReceivedFirstResponse = true
+            handshakeTimer?.cancel()
+            handshakeTimer = nil
+            logHandshake("首包已收到，发送缓存音频 \(pcmQueue.count) 包")
             isConnectionReady = true
             _flushPcmQueue()
             DispatchQueue.main.async { self.onReady?() }
@@ -376,11 +440,16 @@ final class VolcanoASR: NSObject, @unchecked Sendable {
 
 extension VolcanoASR: URLSessionWebSocketDelegate {
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        // 延迟一帧再发首包，确保 socket 已可写（避免 "Socket is not connected"）
-        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        queue.async { [weak self] in
             guard let self = self, self.isRunning, self.isCurrentTask(webSocketTask) else { return }
-            self.sendFullClientRequest()
-            self.receiveLoop()
+            self.handshakeStage = "WebSocket 已打开，配置首包尚未确认发送"
+            self.logHandshake("WebSocket 已打开")
+            // 延迟一帧再发首包，确保 socket 已可写。
+            self.queue.asyncAfter(deadline: .now() + 0.05) {
+                guard self.isRunning, self.isCurrentTask(webSocketTask) else { return }
+                self.sendFullClientRequest()
+                self.receiveLoop()
+            }
         }
     }
     

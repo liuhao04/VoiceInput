@@ -6,11 +6,13 @@
 #   - App 名:    VoiceInput.app
 #   - 安装位置由用户决定（通常拖到 /Applications）
 #
-# 个人版（用于自己日常使用）请用 ./scripts/build-and-install.sh
+# 默认打包本机已验证的 Distribution；首次准备安装包可用 --from-source。
 #
 # 用法:
 #   ./scripts/build-dmg.sh                    # 签名 + 公证（需要 API Key 环境变量）
-#   ./scripts/build-dmg.sh --skip-notarize    # 只签名，跳过公证
+#   ./scripts/build-dmg.sh --universal        # 从源码制作 Apple 芯片和 Intel 通用发行包
+#   ./scripts/build-dmg.sh --from-source      # 从源码准备首个安装包
+#   ./scripts/build-dmg.sh --skip-notarize    # 输出单独命名的未公证测试包
 #
 # 公证需要以下环境变量（或在 ~/.zshrc 中 export）:
 #   NOTARIZE_API_KEY_PATH   - AuthKey_XXXX.p8 文件路径
@@ -23,10 +25,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # 解析参数
+FROM_SOURCE=false
+UNIVERSAL=false
 SKIP_NOTARIZE=false
 for arg in "$@"; do
     case "$arg" in
         --skip-notarize) SKIP_NOTARIZE=true ;;
+        --from-source) FROM_SOURCE=true ;;
+        --universal) FROM_SOURCE=true; UNIVERSAL=true ;;
+        *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
 done
 
@@ -43,10 +50,12 @@ declare -F host_exec >/dev/null || host_exec() { "$@"; }
 plistbuddy() { host_exec /usr/libexec/PlistBuddy "$@"; }
 
 # ---------- 版本信息 ----------
-PLIST="$PROJECT_DIR/Info.plist"
+INSTALLED=/Applications/VoiceInput.app
+PLIST="$INSTALLED/Contents/Info.plist"
+if $FROM_SOURCE; then PLIST="$PROJECT_DIR/Info.plist"; fi
 VERSION=$(plistbuddy -c "Print :CFBundleShortVersionString" "$PLIST")
 BUILD=$(plistbuddy -c "Print :CFBundleVersion" "$PLIST")
-DMG_NAME="VoiceInput-${VERSION}.dmg"
+DMG_NAME="VoiceInput-${VERSION}-${BUILD}.dmg"
 DIST_DIR="$PROJECT_DIR/dist"
 mkdir -p "$DIST_DIR"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
@@ -54,7 +63,10 @@ APP_NAME="VoiceInput"
 # 暂存目录不能放在项目里：项目若在 iCloud Drive 上，文件会带 iCloud 扩展属性，
 # codesign 直接报 "resource fork, Finder information, or similar detritus not allowed"。
 # 远程构建的场景下还要求这个路径对构建机可见，那种情况在 local-env.sh 里覆盖 BUILD_STAGE_DIR。
-STAGE_DIR="${BUILD_STAGE_DIR:-$HOME/.cache/voiceinput-dmg}"
+STAGE_BASE="${BUILD_STAGE_DIR:-$HOME/.cache/voiceinput-dmg}"
+mkdir -p "$STAGE_BASE"
+STAGE_DIR=$(mktemp -d "$STAGE_BASE/package.XXXXXXXX")
+trap 'rm -rf "$STAGE_DIR"' EXIT
 APP_BUNDLE="$STAGE_DIR/$APP_NAME.app"
 ENTITLEMENTS="$PROJECT_DIR/VoiceInput.entitlements"
 
@@ -62,33 +74,6 @@ echo "=== VoiceInput 分发构建 ==="
 echo "版本: $VERSION (build $BUILD)"
 echo ""
 
-# ---------- 构建 ----------
-echo "▶ 构建 release..."
-swift build -c release
-
-# ---------- 创建 app bundle ----------
-echo "▶ 创建 app bundle..."
-rm -rf "$STAGE_DIR"
-mkdir -p "$APP_BUNDLE/Contents/MacOS"
-mkdir -p "$APP_BUNDLE/Contents/Resources"
-
-cp "$PROJECT_DIR/.build/release/VoiceInput" "$APP_BUNDLE/Contents/MacOS/"
-cp "$PROJECT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-# 显式声明分发版的 bundle ID 和显示名（防御性，避免源 plist 被误改）
-plistbuddy -c "Set :CFBundleIdentifier com.voiceinput.mac" "$APP_BUNDLE/Contents/Info.plist"
-plistbuddy -c "Set :CFBundleName VoiceInput" "$APP_BUNDLE/Contents/Info.plist"
-# CFBundlePackageType 是 app bundle 的必需键。缺了它 Gatekeeper 会判
-# "the code is valid but does not seem to be an app"，用户从 DMG 装完打不开。
-# 本机安装不带隔离属性、不走首次验证，所以本地一直没暴露（2026-09-02 发版才发现）。
-plistbuddy -c "Set :CFBundlePackageType APPL" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null   || plistbuddy -c "Add :CFBundlePackageType string APPL" "$APP_BUNDLE/Contents/Info.plist"
-
-if [ -f "$PROJECT_DIR/Assets/AppIcon.icns" ]; then
-    cp "$PROJECT_DIR/Assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/"
-fi
-
-# ---------- 签名 ----------
-# 与 build-and-install.sh 保持一致：优先 Developer ID Application，其次显式 SIGNING_IDENTITY。
-# Distribution DMG 必须签名；这里不支持 SIGNING_IDENTITY=none。
 if [ "$SIGNING_IDENTITY" = "none" ]; then
     echo "❌ Distribution DMG 必须签名，不能使用 SIGNING_IDENTITY=none"
     exit 1
@@ -104,22 +89,71 @@ if [ -z "$SIGN_IDENTITY_EFFECTIVE" ]; then
     exit 1
 fi
 
-# 保险起见再清一次扩展属性：签名对 detritus 零容忍，来源可能是 iCloud、下载隔离、Finder 信息
-host_exec xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+if $FROM_SOURCE; then
+    echo "▶ 构建 release..."
+    build_dir="${VOICEINPUT_BUILD_DIR:-$PROJECT_DIR/.build}"
+    build_args=(-c release --scratch-path "$build_dir")
+    if $UNIVERSAL; then build_args+=(--arch arm64 --arch x86_64); fi
+    swift build "${build_args[@]}"
+    bin_dir=$(swift build "${build_args[@]}" --show-bin-path)
+    bin_dir=${bin_dir##*$'\n'}
+    if $UNIVERSAL; then
+        archs=$(host_exec /usr/bin/lipo -archs "$bin_dir/VoiceInput")
+        for arch in arm64 x86_64; do
+            if [[ " $archs " != *" $arch "* ]]; then
+                echo "Missing $arch in VoiceInput" >&2
+                exit 1
+            fi
+        done
+    fi
 
-echo "▶ 代码签名..."
-codesign --deep --force --options runtime \
-    --sign "$SIGN_IDENTITY_EFFECTIVE" \
-    --entitlements "$ENTITLEMENTS" \
-    "$APP_BUNDLE"
+    # ---------- 创建 app bundle ----------
+    echo "▶ 创建 app bundle..."
+
+    mkdir -p "$APP_BUNDLE/Contents/MacOS"
+    mkdir -p "$APP_BUNDLE/Contents/Resources"
+
+    cp "$bin_dir/VoiceInput" "$APP_BUNDLE/Contents/MacOS/"
+    cp "$PROJECT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+    # 显式声明分发版的 bundle ID 和显示名（防御性，避免源 plist 被误改）
+    plistbuddy -c "Set :CFBundleIdentifier com.voiceinput.mac" "$APP_BUNDLE/Contents/Info.plist"
+    plistbuddy -c "Set :CFBundleName VoiceInput" "$APP_BUNDLE/Contents/Info.plist"
+    # CFBundlePackageType 是 app bundle 的必需键。缺了它 Gatekeeper 会判
+    # "the code is valid but does not seem to be an app"，用户从 DMG 装完打不开。
+    # 本机安装不带隔离属性、不走首次验证，所以本地一直没暴露（2026-09-02 发版才发现）。
+    plistbuddy -c "Set :CFBundlePackageType APPL" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null   || plistbuddy -c "Add :CFBundlePackageType string APPL" "$APP_BUNDLE/Contents/Info.plist"
+
+    if [ -f "$PROJECT_DIR/Assets/AppIcon.icns" ]; then
+        cp "$PROJECT_DIR/Assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/"
+    fi
+
+    # 保险起见再清一次扩展属性：签名对 detritus 零容忍，来源可能是 iCloud、下载隔离、Finder 信息
+    host_exec xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+
+    echo "▶ 代码签名..."
+    ( source "$SCRIPT_DIR/embed-sparkle.sh" "$build_dir" "$APP_BUNDLE" "$SIGN_IDENTITY_EFFECTIVE" )
+    codesign --force --options runtime \
+        --sign "$SIGN_IDENTITY_EFFECTIVE" \
+        --entitlements "$ENTITLEMENTS" \
+        "$APP_BUNDLE"
+
+else
+    host_exec ditto "$INSTALLED" "$APP_BUNDLE"
+fi
 
 # 验证签名
-codesign --verify --deep --strict "$APP_BUNDLE"
+codesign --verify --deep --strict -R '=identifier "com.voiceinput.mac" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$APP_BUNDLE"
+if [[ $(plistbuddy -c "Print :CFBundleVersion" "$APP_BUNDLE/Contents/Info.plist") != "$BUILD" ||
+      $(plistbuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist") != "$VERSION" ]]; then
+    echo "打包期间应用版本发生变化，请重新运行。" >&2
+    exit 1
+fi
 echo "  签名验证通过 ✓"
 
 # ---------- 创建 DMG ----------
 echo "▶ 创建 DMG..."
-rm -f "$DMG_PATH"
+FINAL_PATH="$DMG_PATH"
+DMG_PATH="$STAGE_DIR/$DMG_NAME"
 
 # 创建临时目录用于 DMG 内容
 DMG_STAGING="$STAGE_DIR/staging"
@@ -173,20 +207,18 @@ elif [ -n "$NOTARIZE_API_KEY_PATH" ] && [ -n "$NOTARIZE_API_KEY_ID" ] && [ -n "$
                 --issuer "$NOTARIZE_API_ISSUER_ID" 2>&1 || true
         fi
         echo ""
-        echo "DMG 已生成但未公证: $DMG_PATH"
+        echo "未发布 DMG；现有分发包保留。"
         exit 1
     fi
 else
     echo ""
-    echo "⚠️  未配置公证 API Key，跳过公证"
-    echo "   设置以下环境变量后重新运行即可公证:"
-    echo "     export NOTARIZE_API_KEY_PATH=~/AuthKey_XXXX.p8"
-    echo "     export NOTARIZE_API_KEY_ID=XXXXXXXXXX"
-    echo "     export NOTARIZE_API_ISSUER_ID=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+    echo "缺少 Apple 公证凭证。需要仅签名的测试包时请显式使用 --skip-notarize。" >&2
+    exit 1
 fi
 
-# ---------- 清理 ----------
-rm -rf "$STAGE_DIR"
+if $SKIP_NOTARIZE; then FINAL_PATH="${FINAL_PATH%.dmg}-unnotarized.dmg"; fi
+mv -f "$DMG_PATH" "$FINAL_PATH"
+DMG_PATH="$FINAL_PATH"
 
 # ---------- 完成 ----------
 echo ""
